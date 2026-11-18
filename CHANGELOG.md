@@ -7,28 +7,12 @@ file gives the human-readable story, oldest detail first collapsed to what
 still matters. Exact, code-verified wire behaviour for every version lives in
 [`docs/contracts/LUMAE_SYNC_CONTRACT.md`](docs/contracts/LUMAE_SYNC_CONTRACT.md).
 
-## Unreleased
-
-With Workers set to every worker, the last new tracks no longer wait an hour.
-
-- A helper's waveform batch that ended left the source's pass waiting for
-  the stale recovery of that batch's own attempts, an hour on. When a helper
-  had admitted every due track and its slice ended before it started them
-  all, the tracks it handed back, due at once, waited out that hour, and the
-  source's edge and loudness passes waited behind them. On a 23-track album
-  a helper analysed 10 and the other 13 waited. Since 1.10.0; tracks played
-  meanwhile got their profile on demand as before. A helper's batch that ends
-  now makes the pass due and wakes the runners, so the leader takes the rest
-  in its next turn. A wait of at most a minute (the back-off after an outage
-  or a failed batch) stands.
-- A helper's batch stopped by a media-server outage backs a waiting pass off
-  for that minute from now, instead of leaving it at the later look.
-
 ## 1.11.0 (2026-11-13)
 
 The findings of the 2026-11-13 bug and performance review, and of a second
-read of those fixes, plus Chromaprints for Lumae Explore. AudioMuse 3.2.0 is
-still the minimum, and phones need no update.
+read of those fixes, plus Chromaprints for Lumae Explore and one fix from
+running it on a server. AudioMuse 3.2.0 is still the minimum, and phones need
+no update.
 
 Chromaprints for Lumae Explore
 
@@ -111,6 +95,18 @@ Runner, passes and analysis
   input read takes two payload members instead of the whole payload, a claim
   made right after a publication is kept, and the install migration takes no
   stream-state lock.
+- With Workers set to every worker, the last new tracks no longer wait an
+  hour. A helper's waveform batch that ended left the source's pass waiting
+  for the stale recovery of that batch's own attempts, an hour on. When a
+  helper had admitted every due track and its slice ended before it started
+  them all, the tracks it handed back, due at once, waited out that hour, and
+  the source's edge and loudness passes waited behind them. On a 23-track
+  album a helper analysed 10 and the other 13 waited. Since 1.10.0; tracks
+  played meanwhile got their profile on demand as before. A helper's batch
+  that ends now makes the pass due and wakes the runners, so the leader takes
+  the rest in its next turn. A wait of at most a minute (the back-off after
+  an outage or a failed batch) stands, and a helper's batch stopped by a
+  media-server outage backs a waiting pass off for that minute from now.
 
 Provider identity
 
