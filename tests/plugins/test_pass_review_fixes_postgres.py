@@ -121,6 +121,103 @@ def test_a_helper_skips_a_waveform_source_cooling_down(source_db):
     assert mod._next_shared_source(db, "profile_backfill") == (SERVER, SOURCE)
 
 
+def _waveform_pass(db, status=None, wait=None):
+    """The source's waveform pass: ``(status, time until its next look)``;
+    with ``status``, sets it first."""
+    with db.cursor() as cur:
+        if status:
+            cur.execute(
+                f"INSERT INTO {P}profile_backfill_state (catalog_instance_id, server_id, status, "
+                "next_retry_at) VALUES (%s, %s, %s, now() + %s) "
+                "ON CONFLICT (catalog_instance_id) DO UPDATE SET status=EXCLUDED.status, "
+                "next_retry_at=EXCLUDED.next_retry_at", (SOURCE, SERVER, status, wait))
+        cur.execute(f"SELECT status, next_retry_at - now() FROM {P}profile_backfill_state")
+        row = cur.fetchone()
+    db.commit()
+    return row
+
+
+def _helper_batch(mod, db, monkeypatch, analyze):
+    """One helper waveform batch with ``analyze`` for the analysis; its result
+    and whether it woke the runners for the batch's end (its admission sends a
+    wake of its own)."""
+    wakes = []
+    monkeypatch.setattr(mod, "wake_runners",
+                        lambda _db, reason="work_admitted", commit=False: wakes.append(reason))
+    monkeypatch.setattr(mod, "analyze_tracks_task", analyze)
+    return mod.helper_profile_batch_task(SERVER, SOURCE), "waveform_batch_ended" in wakes
+
+
+def test_tracks_a_helper_hands_back_do_not_wait_out_the_leaders_hour(source_db, monkeypatch):
+    """Red before the fix (the owner's server, 2026-11-18): a helper admitted
+    all 23 new tracks, the leader found none left and set the next look to the
+    attempts' stale recovery an hour on, the helper analysed 10 in its slice
+    and handed 13 back, and they (and the edge and loudness passes behind
+    them) waited out the hour."""
+    mod, db = source_db
+    tracks = ["t1", "t2", "t3"]
+    for track in tracks:
+        _track(db, track)
+    _waveform_pass(db, "queued")
+
+    def analyze(ids, attempt_tokens=None, **_kwargs):
+        # The leader's turn while this batch holds every due track.
+        assert mod.profile_backfill_task(SERVER, SOURCE, None, True)["status"] == "waiting_retry"
+        status, wait = _waveform_pass(db)
+        assert status == "queued" and wait > timedelta(minutes=50)
+        # The slice ends before any track started: all handed back, due at once.
+        mod.release_pending(ids, catalog_instance_id=SOURCE, tokens=attempt_tokens,
+                            count_failure=False)
+        return {"deferred": len(ids), "attempted": 0, "ready": 0, "failed": 0, "skipped": 0}
+
+    result, woke = _helper_batch(mod, db, monkeypatch, analyze)
+
+    assert result["status"] == "queued" and result["processed"] == 0
+    assert _waveform_pass(db) == ("queued", None)
+    assert mod.next_profile_backfill_run(db)[:2] == (SERVER, SOURCE)
+    assert sorted(mod.find_backfill_ids(5, catalog_instance_id=SOURCE, server_id=SERVER)) == tracks
+    assert woke
+
+
+@pytest.mark.parametrize(("status", "wait", "kept"), [
+    # The back-off after an outage or a failed batch (an admission queues a
+    # failed pass and keeps its wait: arm_profile_claim_recovery).
+    ("queued", timedelta(seconds=30), "queued"),
+    ("failed", timedelta(seconds=30), "queued"),
+    # The leader's own batch: it sets the state when it ends.
+    ("running", timedelta(hours=1), "running"),
+])
+def test_a_helper_batch_that_ends_leaves_a_back_off_and_a_running_pass_alone(
+    source_db, monkeypatch, status, wait, kept,
+):
+    mod, db = source_db
+    _track(db, "t1")
+    _waveform_pass(db, status, wait)
+    result, woke = _helper_batch(mod, db, monkeypatch, lambda ids, **_kwargs: {
+        "deferred": 0, "attempted": len(ids), "ready": len(ids), "failed": 0, "skipped": 0})
+    assert result["status"] == "queued" and result["processed"] == 1
+    kept_status, kept_wait = _waveform_pass(db)
+    assert kept_status == kept and wait - timedelta(seconds=10) < kept_wait <= wait
+    assert not woke
+
+
+def test_a_helper_batch_stopped_by_an_outage_backs_a_waiting_pass_off_from_now(
+    source_db, monkeypatch,
+):
+    """The tracks the batch released are due: the pass tries again after the
+    back-off, not at the later look the leader had set."""
+    mod, db = source_db
+    _track(db, "t1")
+    _waveform_pass(db, "queued", timedelta(hours=1))
+    result, woke = _helper_batch(mod, db, monkeypatch, lambda ids, **_kwargs: {
+        "deferred": len(ids), "download_breaker": True})
+    assert result["status"] == "waiting_retry"
+    status, wait = _waveform_pass(db)
+    back_off = timedelta(seconds=mod.BACKFILL_ABORT_RETRY_SECONDS)
+    assert status == "queued" and back_off - timedelta(seconds=10) < wait <= back_off
+    assert woke
+
+
 # --- 12 -----------------------------------------------------------------------
 
 def _relationship_waiting(db, seconds):

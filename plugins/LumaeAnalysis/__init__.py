@@ -7613,14 +7613,42 @@ def helper_profile_batch_task(server_id, catalog_instance_id, deadline=None):
         )
         if (result or {}).get("download_breaker"):
             # A media-server outage: the source's pass backs off for the
-            # helpers too (the leader's running batch sets its own retry).
+            # helpers too (the leader's running batch sets its own retry). A
+            # queued pass waits the back-off from now, also when the leader
+            # had set a later look (see below): the tracks this batch released
+            # are due.
             cur.execute(
                 f"""UPDATE {profile_backfill_state_table()}
-                       SET next_retry_at=GREATEST(COALESCE(next_retry_at, now()),
-                                                  now() + make_interval(secs => %s))
+                       SET next_retry_at=CASE WHEN status='queued'
+                               THEN now() + make_interval(secs => %s)
+                               ELSE GREATEST(COALESCE(next_retry_at, now()),
+                                             now() + make_interval(secs => %s)) END
                      WHERE catalog_instance_id=%s AND status IN ('queued', 'failed')""",
-                (float(BACKFILL_ABORT_RETRY_SECONDS), catalog_instance_id),
+                (float(BACKFILL_ABORT_RETRY_SECONDS), float(BACKFILL_ABORT_RETRY_SECONDS),
+                 catalog_instance_id),
             )
+        else:
+            # The source's next look can be the stale recovery of this
+            # batch's attempts, an hour on: a leader that finds every due
+            # track admitted here sets it (next_profile_retry_at), as does the
+            # admission itself for a pass that was not queued
+            # (arm_profile_claim_recovery). The batch is over: the tracks it
+            # did not start are due at once, and a failure's retry may be a
+            # minute away, so the leader looks again now and sets what is
+            # true. Up to 1.11.0 those tracks, and with them the source's edge
+            # and loudness passes, waited out the hour. A wait of at most the
+            # abort back-off (an outage, a failed batch) stands.
+            cur.execute(
+                f"""UPDATE {profile_backfill_state_table()}
+                       SET next_retry_at=NULL, updated_at=now()
+                     WHERE catalog_instance_id=%s AND status='queued'
+                       AND next_retry_at > now() + make_interval(secs => %s)""",
+                (catalog_instance_id, float(BACKFILL_ABORT_RETRY_SECONDS)),
+            )
+        changed = cur.rowcount > 0
+    if changed:
+        # The leader's sleep was set for the look this replaces.
+        wake_runners(db, "waveform_batch_ended")
     db.commit()
     if (result or {}).get("download_breaker"):
         return {**result, "status": "waiting_retry", "processed": analysed}
