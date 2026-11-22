@@ -191,6 +191,45 @@ def test_exact_metadata_resolution_does_not_assert_recognition():
     assert 'editionDate' not in result['verifiedFields']
 
 
+def test_a_lookup_with_null_joinphrases_and_names_resolves():
+    # MusicBrainz's release-group lookup ends its credits with "joinphrase": null
+    # (its search leaves the key out); this crashed every such album's lookup.
+    load_plugin()
+    mod = importlib.import_module('plugins.LumaeAnalysis.music_metadata')
+    identity = uid()
+    class LookupClient:
+        def get(self, kind, entity_id=None, **kwargs):
+            if not entity_id:
+                return {'release-groups': [{'id': identity, 'title': 'Kids in Love',
+                                            'artist-credit': [{'name': 'Kygo', 'artist': {'id': uid(), 'name': 'Kygo'}}]}],
+                        'count': 1}
+            return {'id': identity, 'title': 'Kids in Love', 'primary-type': 'Album',
+                    'artist-credit': [{'name': 'Kygo', 'artist': {'id': uid(), 'name': 'Kygo'}, 'joinphrase': None}]}
+    result = mod.resolve({'kind': 'release-group', 'title': 'Kids in Love', 'artist': 'Kygo'}, LookupClient())
+    assert result['status'] == 'verified' and result['verifiedFields']['id'] == identity
+    credits = {'artist-credit': [{'name': None, 'artist': {'name': 'A'}, 'joinphrase': ' & '},
+                                 {'name': None, 'artist': {'name': None}, 'joinphrase': None}, 'junk']}
+    assert mod.artist_name(credits) == 'A & '
+    assert mod.artist_name({'artist-credit': None}) == ''
+
+
+def test_a_lookup_that_raises_is_logged_and_fails_the_job(api, caplog):
+    client, _, meta, db = api
+    entity = {'id': uid(), 'kind': 'artist', 'title': 'Artist'}
+    client.post('/api/music_metadata/prepare', json={'entities': [entity]})
+    class BrokenClient:
+        def __init__(self, db, **kwargs):
+            pass
+        def get(self, *args, **kwargs):
+            raise TypeError('unexpected payload')
+    with caplog.at_level('ERROR', logger='lumae_analysis.music_metadata'):
+        assert meta.run_one(db=db, client_factory=BrokenClient, critical=lambda db: False)['status'] == 'failed'
+    logged = [r for r in caplog.records if r.name == 'lumae_analysis.music_metadata']
+    assert logged and entity['id'] in logged[0].getMessage() and 'unexpected payload' in logged[0].exc_text
+    job = client.get('/api/music_metadata/status').get_json()['jobs'][0]
+    assert job['status'] == 'failed'
+
+
 def test_expired_lease_and_cancelled_worker_cannot_publish(api):
     client, _, meta, db = api
     from plugin.api import table

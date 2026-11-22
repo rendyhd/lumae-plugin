@@ -1,6 +1,7 @@
 """External MusicBrainz entities: durable bounded jobs, independent of collected albums."""
 import hashlib
 import json
+import logging
 import unicodedata
 import uuid
 from flask import jsonify, request
@@ -10,6 +11,8 @@ from .personal_discovery import principal, identifier
 from .credits_musicbrainz import Client, MusicBrainzDeferred, _quoted
 from .credits_service import paused, playback_pending
 from .reconcile import wake_runners
+
+logger = logging.getLogger("lumae_analysis.music_metadata")
 
 SCHEMA_VERSION = 1
 KINDS = {"artist", "release-group", "release", "recording"}
@@ -99,7 +102,9 @@ def normalized(value):
 
 
 def artist_name(entity):
-    return "".join((a.get("name") or (a.get("artist") or {}).get("name", "")) + a.get("joinphrase", "") for a in entity.get("artist-credit", []) if isinstance(a, dict))
+    # A lookup's last credit carries "joinphrase": null, and a name can be null.
+    return "".join(str(a.get("name") or (a.get("artist") or {}).get("name") or "") + str(a.get("joinphrase") or "")
+                   for a in entity.get("artist-credit") or [] if isinstance(a, dict))
 
 
 def membership(details, client):
@@ -214,6 +219,8 @@ def run_one(*, db=None, client_factory=Client, critical=playback_pending, deadli
         result, status, error, delay = None, "deferred", str(exc), exc.retry_seconds
     except Exception:
         db.rollback()
+        # The job keeps only a generic error; the cause belongs in the log.
+        logger.exception("lumae_analysis metadata lookup %s failed (%s)", job_id, entity.get("kind"))
         result, status, error, delay = None, "failed", "metadata_lookup_failed", 0
     with db.cursor() as cur:
         cur.execute(f"""UPDATE {table('metadata_jobs')} SET status=%s,result=%s::jsonb,error=%s,
