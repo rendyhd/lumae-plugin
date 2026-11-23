@@ -7,17 +7,10 @@ file gives the human-readable story, oldest detail first collapsed to what
 still matters. Exact, code-verified wire behaviour for every version lives in
 [`docs/contracts/LUMAE_SYNC_CONTRACT.md`](docs/contracts/LUMAE_SYNC_CONTRACT.md).
 
-## Unreleased
-
-- Album and single metadata lookups no longer fail for albums whose
-  MusicBrainz artist credit ends with a null join phrase (such as Kygo's
-  "Kids in Love"): the lookup raised on it and the job was marked failed. A lookup that fails unexpectedly now logs its cause; the
-  job still reports only `metadata_lookup_failed`.
-
 ## 1.11.0 (2026-11-13)
 
 The findings of the 2026-11-13 bug and performance review, and of a second
-read of those fixes, plus Chromaprints for Lumae Explore and one fix from
+read of those fixes, plus Chromaprints for Lumae Explore and two fixes from
 running it on a server. AudioMuse 3.2.0 is still the minimum, and phones need
 no update.
 
@@ -161,6 +154,12 @@ Collections, pages and the rest
 - The settings and database-state pages show a state they cannot read as
   unavailable, roll back after a failed read and read each state once.
   Redaction masks more credential and path shapes.
+- Album and single metadata lookups no longer fail for albums whose
+  MusicBrainz artist credit ends with a null join phrase (such as Kygo's
+  "Kids in Love"): the lookup raised on it and the job was marked
+  `metadata_lookup_failed`, 30 times on one server in a week. A lookup that
+  fails unexpectedly now logs its cause; the job still reports only
+  `metadata_lookup_failed`.
 
 Repository: the Friend Album Discovery plugin (`plugins/FederatedAlbums`) is
 removed with its tests. It was private development and never in the public
