@@ -214,6 +214,7 @@ def test_health_endpoint_reports_schema_and_analyzer_versions(monkeypatch):
             "vibes": {"schema_version": 1, "enabled": False, "scope": "shared", "max_vibe_bytes": 65536},
             "undertone": {"schema_version": 1, "enabled": False, "scope": "shared", "max_record_bytes": 32768, "max_batch": 200, "kinds": ["category", "detail", "field", "group", "item", "preset"]},
             "journeys": {"schema_version": 1, "enabled": False, "scope": "shared", "max_journey_bytes": 1500000},
+            "pick_exclusions": {"schema_version": 1, "enabled": False, "scope": "shared", "max_list_bytes": 262144, "max_track_ids": 4096, "max_resolved_ids": 100000, "resolved_page": 5000},
             "covers": {"schema_version": 1, "enabled": False, "scope": "shared", "max_cover_bytes": 4096, "max_image_bytes": 524288, "image_types": ["image/jpeg", "image/png", "image/webp"]},
             "collections": {
                 "schema_version": 1,

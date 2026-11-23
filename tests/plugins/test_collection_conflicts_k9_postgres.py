@@ -716,7 +716,8 @@ def test_health_answers_200_with_a_null_scope_for_an_unknown_auth_method(monkeyp
 
     app.register_blueprint(mod.bp)
     client = app.test_client()
-    scoped = ("collections", "shelves", "vibes", "undertone", "journeys", "covers", "personal_discovery")
+    scoped = ("collections", "shelves", "vibes", "undertone", "journeys", "pick_exclusions", "covers",
+              "personal_discovery")
 
     def health(headers):
         response = client.get("/api/health", headers=headers)
@@ -744,6 +745,8 @@ def test_health_answers_200_with_a_null_scope_for_an_unknown_auth_method(monkeyp
         assert client.get("/api/vibes/changes?catalog_id=catalog-a",
                           headers=headers).status_code == 401
         assert client.get("/api/journeys/changes?catalog_id=catalog-a",
+                          headers=headers).status_code == 401
+        assert client.get("/api/pick_exclusions?catalog_id=catalog-a",
                           headers=headers).status_code == 401
         assert client.get("/api/covers/changes?catalog_id=catalog-a",
                           headers=headers).status_code == 401

@@ -401,10 +401,12 @@ def _rekey_plugin_owned_state(cur, catalog_instance_id, mappings, legacy_profile
     from .vibes import rekey_vibes
     from .covers import rekey_covers
     from .journeys import rekey_journeys
+    from .pick_exclusions import rekey_pick_exclusions
     rekey_shelves(cur, catalog_instance_id, exact)
     rekey_vibes(cur, catalog_instance_id, exact)
     rekey_covers(cur, catalog_instance_id, exact)
     rekey_journeys(cur, catalog_instance_id, exact)
+    rekey_pick_exclusions(cur, catalog_instance_id, exact)
 
 
 def _rekey_collections(cur, catalog_instance_id, mappings):

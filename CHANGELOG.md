@@ -7,6 +7,28 @@ file gives the human-readable story, oldest detail first collapsed to what
 still matters. Exact, code-verified wire behaviour for every version lives in
 [`docs/contracts/LUMAE_SYNC_CONTRACT.md`](docs/contracts/LUMAE_SYNC_CONTRACT.md).
 
+## Unreleased
+
+Exclude from Keep playing (Lumae KX.10; contract §5.9, for 1.12.0). Nothing
+happens until a version of Lumae with the list syncs: an upgrade adds four empty
+tables.
+
+- `capabilities.pick_exclusions`, `GET /api/pick_exclusions` and
+  `POST /api/pick_exclusions/mutations`: the one list of songs Lumae never
+  picks on its own, kept per person and per catalogue, with a revision check
+  (409 `pick_exclusions_conflict` with the current record) and receipts as
+  saved Vibes have. Switched by the collection manager. The plugin stores the
+  list as sent and never evaluates a rule.
+- `POST` and `GET /api/pick_exclusions/resolved`: the track ids one client
+  worked out from the list, for a client that cannot evaluate every rule
+  (Lumae Radio). An upload names the list revision it was worked out from and is
+  refused (409 `pick_exclusions_resolved_stale`) when that is not the current
+  one. The ids are stored sorted by code point and read in pages of up to 5,000,
+  with a count and a SHA-256 digest.
+- A provider-identity rekey rewrites old ids in the list, the resolved set and
+  the receipts; the list keeps its revision. Receipts expire after 30 days
+  (`pick_exclusion_mutations_deleted` in the daily collection cleanup's result).
+
 ## 1.11.0 (2026-11-13)
 
 The findings of the 2026-11-13 bug and performance review, and of a second

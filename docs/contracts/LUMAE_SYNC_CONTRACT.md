@@ -130,6 +130,7 @@ This route always answers 200 (unless an exception occurs, or the request carrie
 | `vibes` | absent in 1.3.4 and earlier. **1.4.0:** `schema_version: 1`, `enabled`, `scope`, `max_vibe_bytes: 65536` | Saved Vibe sync (§5.5). `enabled` and `scope` follow the `shelves` rules above. |
 | `covers` | absent in 1.4.0 and earlier. **1.5.0:** `schema_version: 1`, `enabled`, `scope`, `max_cover_bytes: 4096`, `max_image_bytes: 524288`, `image_types: ["image/jpeg","image/png","image/webp"]` | Custom covers (§5.6). `enabled` and `scope` follow the `shelves` rules above. |
 | `journeys` | absent in 1.8.0 and earlier. **1.9.0:** `schema_version: 1`, `enabled`, `scope`, `max_journey_bytes: 1500000` | Journey sync (§5.7). `enabled` and `scope` follow the `shelves` rules above. |
+| `pick_exclusions` | absent in 1.11.x and earlier. **1.12.0 (unreleased, KX.9):** `schema_version: 1`, `enabled`, `scope`, `max_list_bytes: 262144`, `max_track_ids: 4096`, `max_resolved_ids: 100000`, `resolved_page: 5000` | Exclude from Keep playing (§5.9). `enabled` and `scope` follow the `shelves` rules above. |
 | `collections` | `schema_version: 1`, `backup_version: 1`, `enabled`, `scope`. **1.3.0 adds** `feed_epoch: true` (K8, P3-4a), `contract: 2` (K9, P3-4b) and `source_scoped_items: true` (K10, P3-5a). | `collection_manager.py:18-20, 53-57`. `feed_epoch` gates the feed `epoch` echo and 410 (§5.2) and the snapshot route (§5.2a). `contract` is the collections contract a request can opt in to with the header `X-Lumae-Collections-Contract` (K9, §5.3); it also covers shelf mutations (§5.4). |
 | `catalog_mirror` | `contract_revision`, `catalog_schema_version: 3`, `analysis_schema_version: 2`, `catalog_builder_version`, `supported_core_range`, `supported_provider_types: ["navidrome"]`, `features: [...]` | `catalog_capability()`, 1753-1762. `features` is the static `CATALOG_FEATURES` list (120-162), which includes `profile_cursor_stream` and `source_scoped_profiles`. **1.6.0:** `supported_provider_types: ["jellyfin", "navidrome"]` (sorted); see §2.1. |
 | `credits` | `credits_service.capability()` | out of scope |
@@ -1087,6 +1088,43 @@ Undertone is an app inside Lumae with a library of its own (Auralscape `docs/und
 - **`GET /api/undertone/sources`.** This principal's sources, most recently changed first: `{sources: [{source, tracks, albums, presets, seq, library, serverType}], max_batch}` (live records only; `library` and `serverType` from `item:source`, null without one). `Cache-Control: private, no-store`.
 - **`GET /undertone`** (Lumae UT.9) is the Undertone page, beside Living Collections in the Plugins menu and switched by the same setting. It reads a source through the changes feed and writes through `/mutations/batch` with the revisions it holds (a 409 is written once more over the server's revision: the page's edit is the newer one), with `updatedAt` set to the time of the edit. It exports and imports the phone's Undertone file (`lumae-undertone` version 1) and matches a file's music with the phone's ladder (the same source's ids, MusicBrainz id, path, then artist, album, title and track number with the length within 2 s).
 - **Client rules.** Send the outbox, then pull. Send a delete only for a record the person deleted. Treat a 409 whose `record` equals what was sent (or is a tombstone for a delete) as success; otherwise merge the server's record with the local edit and send again over its revision. Retry a lost response with the same `id` and body.
+
+### 5.9 Exclude from Keep playing (`pick_exclusions.py`, 1.12.0, unreleased; Lumae KX.9)
+
+Note: the Auralscape copy of this file numbers this section §5.8, because it has no Undertone section yet. In this file, the master, Undertone is §5.8 and this section is §5.9.
+
+Gate: `capabilities.pick_exclusions` = `{schema_version: 1, enabled, scope, max_list_bytes: 262144, max_track_ids: 4096, max_resolved_ids: 100000, resolved_page: 5000}`. Data is scoped by (principal, `catalog_id`) and switched by the collection-manager setting, exactly as saved Vibes (§5.5); with `scope: null` every route answers that caller 401, and every route answers 404 `collection_manager_disabled` when the setting is off.
+
+The list names the songs Lumae never picks on its own (Keep playing, vibes, The Pulse, radio stations); they still play when a person chooses them. The app owns what the list means. The plugin stores it as sent (unknown keys kept), never evaluates a rule, and never builds or edits a list itself. Auralscape: `docs/exclude-from-keep-playing-plan-2026-11-22.md`, `src/lib/pickExclusions.ts`, `src/services/pickExclusionSync.ts`.
+
+There is one list per scope, so there is no id, no feed and no delete: an empty list is a list.
+
+- **Record:** `{revision, list}`. `revision` is an integer ≥ 1, raised by every accepted write.
+  - `list` is `{version: 1, matchMode: "any"|"all", rules: [...], addedTrackIds: [...], allowedTrackIds: [...], updatedAt}`.
+  - `rules` holds at most 200 objects, the app's smart-playlist rules (`CuratorRule`), stored as sent.
+  - `addedTrackIds` (songs excluded by hand) and `allowedTrackIds` (songs a rule matches that are let through) each hold at most `max_track_ids` distinct catalogue track ids, 1–256 chars.
+  - `updatedAt` is a finite number ≥ 0 (ms). The canonical `list` JSON is at most `max_list_bytes` UTF-8 bytes.
+- **Resolved set:** the track ids one client worked out from the list against its own library, for a client that cannot evaluate every rule (Lumae Radio). Summary `{listRevision, resolvedAt, count, digest}`: `listRevision` is the record revision it was worked out from, `resolvedAt` the client's time (ms), `digest` the lowercase SHA-256 of the ids sorted ascending by code point and joined with `\n`. The plugin stores the ids sorted that way.
+- **`GET /api/pick_exclusions?catalog_id=…`.** 200 `{record: {revision, list} | null, resolved: <summary> | null}`, `Cache-Control: private, no-store`. 400 for a bad `catalog_id` (1–512 chars).
+- **`POST /api/pick_exclusions/mutations?catalog_id=…`.** Body `{id, baseRevision, list}`.
+  - `id` (1–200 chars) is the receipt key. `baseRevision` (int ≥ 0) is the revision the client last saw; 0 means "no record".
+  - Validation as the record rules above, 400 with a sentence. NaN or Infinity anywhere is 400. A request body over twice `max_list_bytes` (`Content-Length`) is 400.
+  - **Revision check.** If the record's current revision (0 when absent) differs from `baseRevision`: **409 `{"error":"pick_exclusions_conflict","record":<current record or null>}`**, and nothing changes. Otherwise the list is stored and the revision becomes current + 1. 200 `{record}`.
+  - The stored resolved set is left as it is. Its `listRevision` no longer equals the record's, which is how a reader knows it is out of date.
+  - **Receipts** as §5.5: keyed by `id` in the scope and bound to the canonical body; a replay answers the stored 200; another body under the same `id` is **409 `{"error":"idempotency_key_conflict"}`**; only 200 responses are stored; they expire after 30 days (daily `collection_retention_task`).
+- **`POST /api/pick_exclusions/resolved?catalog_id=…`.** Body `{listRevision, resolvedAt, trackIds}`. It replaces the scope's resolved set as a whole, so a retry is idempotent and there is no receipt.
+  - `trackIds` holds at most `max_resolved_ids` distinct ids, 1–256 chars. A request body over 4,194,304 bytes (`Content-Length`) is 400.
+  - If `listRevision` differs from the record's current revision (or there is no record): **409 `{"error":"pick_exclusions_resolved_stale","revision":<current revision or 0>}`**, and nothing changes.
+  - 200 `{resolved: <summary>}`.
+- **`GET /api/pick_exclusions/resolved?catalog_id=…&offset=0&limit=5000`.** `limit` 1–`resolved_page` (default `resolved_page`), `offset` ≥ 0. 200 `{resolved: <summary> | null, trackIds: [...], offset, hasMore}`, the ids in stored order, `Cache-Control: private, no-store`. A reader that sees the `digest` change between pages starts again from offset 0.
+- **Provider-identity rekey** rewrites exact old provider ids inside the stored list, the resolved set and receipts for the rekeyed catalogue, under the scope lock, as §5.5: the record keeps its revision. The resolved set is sorted again and its digest recomputed.
+- **Client rules.**
+  - Local-first: without the capability, with `enabled` false or `scope` null, a client keeps its own list and sends nothing.
+  - A client that edits sends its list over the revision it last saw. Treat a 409 whose `record.list` equals what was sent as success.
+  - On any other `pick_exclusions_conflict`, merge three ways against the list last synced (`mergePickExclusionLists`): hand-added and let-through ids merge as set changes; rules and `matchMode` take the side that changed. When both sides changed the rules differently the server's rules stand, the client's edit is kept on the device as a draft for the person to review, and nothing is sent for it.
+  - A client that resolves the list (a phone, Lumae Web) uploads its resolved set after the record it resolved is acknowledged, and again when its own set changes. It does not upload merely because another client's upload differs from its own: a rating or last-played rule can resolve differently per device, and the last upload after a real change stands.
+  - A client that only reads (Lumae Radio) applies the resolved set only while `resolved.listRevision` equals `record.revision`. Otherwise, or when the record is missing or unreadable, it keeps the set it last applied and reports why. It never writes.
+  - Retry a lost mutation response with the same `id` and the same body.
 
 ---
 

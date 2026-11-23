@@ -727,6 +727,7 @@ def test_retention_purges_discovery_receipts(monkeypatch):
     for module, name in ((mod.vibes, "purge_expired_vibe_mutations"),
                          (mod.undertone, "purge_expired_undertone_mutations"),
                          (mod.journeys, "purge_expired_journey_mutations"),
+                         (mod.pick_exclusions, "purge_expired_pick_exclusion_mutations"),
                          (mod.covers, "purge_expired_cover_mutations"),
                          (mod.covers, "purge_unused_cover_images")):
         monkeypatch.setattr(module, name, lambda _db: 0)
