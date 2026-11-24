@@ -7,9 +7,23 @@ file gives the human-readable story, oldest detail first collapsed to what
 still matters. Exact, code-verified wire behaviour for every version lives in
 [`docs/contracts/LUMAE_SYNC_CONTRACT.md`](docs/contracts/LUMAE_SYNC_CONTRACT.md).
 
-## Unreleased
+## 1.11.0 (2026-11-13)
 
-Exclude from Keep playing (Lumae KX.10; contract §5.9, for 1.12.0). Nothing
+The findings of the 2026-11-13 bug and performance review, and of a second
+read of those fixes, plus Chromaprints for Lumae Explore, the Exclude from
+Keep playing list and two fixes from running it on a server. AudioMuse 3.2.0
+is still the minimum, and phones need no update.
+
+Chromaprints for Lumae Explore
+
+- New route `POST /api/catalog/analysis/chromaprints`: the raw Chromaprints
+  AudioMuse keeps for up to 100 of a catalogue's tracks, so a client can pass
+  them on. Lumae sends them to Lumae Explore with an album's bundle and stores
+  none. Health lists it as `capabilities.analysis_chromaprints`; only
+  AudioMuse 3 has prints. Nothing else changes, and older phones never call it.
+  Contract §3.8a.
+
+Exclude from Keep playing (Lumae KX.10; contract §5.9). Nothing
 happens until a version of Lumae with the list syncs: an upgrade adds four empty
 tables.
 
@@ -28,22 +42,6 @@ tables.
 - A provider-identity rekey rewrites old ids in the list, the resolved set and
   the receipts; the list keeps its revision. Receipts expire after 30 days
   (`pick_exclusion_mutations_deleted` in the daily collection cleanup's result).
-
-## 1.11.0 (2026-11-13)
-
-The findings of the 2026-11-13 bug and performance review, and of a second
-read of those fixes, plus Chromaprints for Lumae Explore and two fixes from
-running it on a server. AudioMuse 3.2.0 is still the minimum, and phones need
-no update.
-
-Chromaprints for Lumae Explore
-
-- New route `POST /api/catalog/analysis/chromaprints`: the raw Chromaprints
-  AudioMuse keeps for up to 100 of a catalogue's tracks, so a client can pass
-  them on. Lumae sends them to Lumae Explore with an album's bundle and stores
-  none. Health lists it as `capabilities.analysis_chromaprints`; only
-  AudioMuse 3 has prints. Nothing else changes, and older phones never call it.
-  Contract §3.8a.
 
 A media server that stops handing over files no longer spends the library's
 retries.
