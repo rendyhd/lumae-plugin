@@ -11,7 +11,7 @@ still matters. Exact, code-verified wire behaviour for every version lives in
 
 The findings of the 2026-11-13 bug and performance review, and of a second
 read of those fixes, plus Chromaprints for Lumae Explore, the Exclude from
-Keep playing list and two fixes from running it on a server. AudioMuse 3.2.0
+Keep playing list and three fixes from running it on a server. AudioMuse 3.2.0
 is still the minimum, and phones need no update.
 
 Chromaprints for Lumae Explore
@@ -127,6 +127,18 @@ Runner, passes and analysis
   the rest in its next turn. A wait of at most a minute (the back-off after
   an outage or a failed batch) stands, and a helper's batch stopped by a
   media-server outage backs a waiting pass off for that minute from now.
+- A catalogue refresh that only changes cover ids no longer scores every
+  album and artist again. Navidrome gives a song's cover id a content hash the
+  first time its cover is asked for, so one server rebuilt all 2,326 albums
+  and 1,096 artists about every six hours, 16 to 54 minutes each, to change a
+  few dozen rows. A relationship build is now pinned to a digest of the
+  catalogue rows it scores, without their cover ids, instead of the catalogue
+  generation (build format 3, so a build staged by an older version starts
+  again once). When a new generation changes none of those rows, the published
+  rows whose own or candidate cover ids changed are rewritten as one new
+  relationship generation and nothing is scored; with no such row only the
+  generation is recorded. A changed title, album, artist or track order is
+  scored again as before.
 
 Provider identity
 
