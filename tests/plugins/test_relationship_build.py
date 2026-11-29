@@ -697,6 +697,213 @@ def bump_analysis_epoch(db):
     db.commit()
 
 
+def republish_catalog(db, change_sql=None):
+    """Publish catalogue generation N+1 as a copy of N, optionally edited, and
+    drop N as a scan does. ``change_sql`` takes the new generation once."""
+    with db.cursor() as cur:
+        cur.execute("SELECT published_generation FROM plugin_lumae_analysis__catalog_state")
+        generation = cur.fetchone()[0]
+        for table in ('catalog_artists', 'catalog_albums', 'catalog_tracks'):
+            cur.execute(f"""
+                CREATE TEMP TABLE copied ON COMMIT DROP AS
+                SELECT * FROM plugin_lumae_analysis__{table} WHERE published_generation=%s;
+                UPDATE copied SET published_generation=published_generation+1;
+                DELETE FROM plugin_lumae_analysis__{table} WHERE published_generation=%s;
+                INSERT INTO plugin_lumae_analysis__{table} SELECT * FROM copied;
+                DROP TABLE copied;
+            """, (generation, generation))
+        if change_sql:
+            cur.execute(change_sql, (generation + 1,))
+        cur.execute("UPDATE plugin_lumae_analysis__catalog_state SET published_generation=%s",
+                    (generation + 1,))
+    db.commit()
+    return generation + 1
+
+
+def build_id(db):
+    return scalar(db, 'SELECT build_id FROM plugin_lumae_analysis__relationship_builds')
+
+
+def rows_by_entity(db):
+    return {(kind, key): payload for kind, key, payload in published(db)}
+
+
+NO_RESCORING = {'candidate_lookup': lambda *_: pytest.fail('scored unchanged inputs again')}
+RENAME_FIRST_COVER = ("UPDATE plugin_lumae_analysis__catalog_tracks SET cover_art_id='mf-renamed' "
+                      "WHERE published_generation=%s AND track_id='tr-0'")
+
+
+# RCA 2026-11-27: the music server renamed the cover ids of a few songs a day,
+# every scan published a catalogue generation, and each generation scored the
+# whole library again.
+def test_relationship_identity_digests_the_catalogue_inputs_not_the_generation(relationship_db):
+    db = relationship_db
+
+    def identity():
+        with db.cursor() as cur:
+            found = rb.input_identity(cur, 'catalog-a')
+        db.rollback()
+        return found
+
+    before = identity()
+    assert 'catalog_generation' not in before
+    republish_catalog(db)
+    assert identity() == before
+    # Neither a cover id nor a field the build does not read is an input.
+    for unread in (
+        RENAME_FIRST_COVER,
+        "UPDATE plugin_lumae_analysis__catalog_artists SET cover_art_id='ar-renamed' "
+        "WHERE published_generation=%s",
+        "UPDATE plugin_lumae_analysis__catalog_tracks SET title='Renamed', metadata_fp='changed', "
+        "payload=payload||'{\"played\":\"2026-11-27T10:00:00Z\"}' WHERE published_generation=%s",
+    ):
+        republish_catalog(db, unread)
+        assert identity() == before, unread
+    for change in (
+        "UPDATE plugin_lumae_analysis__catalog_albums SET name='Renamed album' "
+        "WHERE published_generation=%s AND album_id='al-0'",
+        "UPDATE plugin_lumae_analysis__catalog_tracks SET artist_display='Another artist' "
+        "WHERE published_generation=%s AND track_id='tr-1'",
+        "UPDATE plugin_lumae_analysis__catalog_tracks SET track_number=9 "
+        "WHERE published_generation=%s AND track_id='tr-2'",
+        "UPDATE plugin_lumae_analysis__catalog_tracks SET payload='{\"_lumae\":{\"year\":1999}}' "
+        "WHERE published_generation=%s AND track_id='tr-3'",
+        "UPDATE plugin_lumae_analysis__catalog_tracks SET available=FALSE "
+        "WHERE published_generation=%s AND track_id='tr-4'",
+    ):
+        republish_catalog(db, change)
+        changed = identity()
+        assert changed['catalog_inputs'] != before['catalog_inputs'], change
+        assert changed['analysis_inputs'] == before['analysis_inputs']
+        before = changed
+
+
+def test_a_catalogue_generation_that_only_renames_a_cover_refreshes_it_without_scoring(
+        relationship_db, caplog):
+    db = relationship_db
+    first = finish(db)
+    before, build = rows_by_entity(db), build_id(db)
+    album, other = ('album', 'artist 0::album 0'), ('album', 'artist 1::album 1')
+    assert before[album]['coverItemId'] == 'tr-0'
+    assert [row['coverItemId'] for row in before[other]['candidates']] == ['tr-0']
+
+    generation = republish_catalog(db, RENAME_FIRST_COVER)
+    with caplog.at_level(logging.INFO, logger='lumae.relationships'):
+        second = finish(db, **NO_RESCORING)
+
+    assert build_id(db) == build
+    after = rows_by_entity(db)
+    # The album's own row and the row that names it as a candidate.
+    assert after[album] == {**before[album], 'coverItemId': 'mf-renamed'}
+    assert [row['coverItemId'] for row in after[other]['candidates']] == ['mf-renamed']
+    assert {key: row for key, row in after.items() if key[0] == 'artist'} == \
+           {key: row for key, row in before.items() if key[0] == 'artist'}
+    assert (second['generation'], second['changes']) == (first['generation'] + 1, 2)
+    status = e.relationship_status(db, 'catalog-a')
+    assert (status['status'], status['generation']) == ('complete', second['generation'])
+    assert status['source_catalog_generation'] == generation
+    assert status['cursor'] == second['cursor']
+    assert scalar(db, 'SELECT count(DISTINCT result_generation) '
+                      'FROM plugin_lumae_analysis__relationship_results') == 1
+    delta = e.read_relationship_changes(db, first['cursor'])
+    assert [(row['entity_type'], row['entity_id'], row['operation'], row['generation'])
+            for row in delta['changes']] == [
+        (*album, 'upsert', second['generation']), (*other, 'upsert', second['generation'])]
+    assert delta['changes'][0]['payload'] == after[album]
+    assert delta['head_cursor'] == second['cursor']
+    assert any('covers refreshed' in record.getMessage() for record in caplog.records)
+
+    # The refreshed rows are the ones a build from nothing publishes.
+    bump_analysis_epoch(db)
+    rebuilt = finish(db)
+    assert build_id(db) != build
+    assert rebuilt['changes'] == 0 and rows_by_entity(db) == after
+
+
+def test_a_catalogue_generation_that_changes_no_input_and_no_cover_is_only_recorded(relationship_db):
+    db = relationship_db
+    first = finish(db)
+    before, build = published(db), build_id(db)
+    generation = republish_catalog(
+        db, "UPDATE plugin_lumae_analysis__catalog_tracks SET title='Renamed' "
+            "WHERE published_generation=%s")
+
+    assert finish(db, **NO_RESCORING) == first
+
+    assert build_id(db) == build and published(db) == before
+    status = e.relationship_status(db, 'catalog-a')
+    assert (status['status'], status['generation'], status['cursor']) == (
+        'complete', first['generation'], first['cursor'])
+    assert status['source_catalog_generation'] == generation
+    assert scalar(db, 'SELECT count(*) FROM plugin_lumae_analysis__relationship_changes') == \
+           first['changes']
+    # Current now: a further step reads the catalogue's covers no more.
+    assert finish(db, **NO_RESCORING) == first
+
+
+def test_a_catalogue_generation_that_changes_an_input_is_scored_again(relationship_db):
+    db = relationship_db
+    first = finish(db)
+    build = build_id(db)
+    generation = republish_catalog(
+        db, "UPDATE plugin_lumae_analysis__catalog_albums SET name='Renamed album' "
+            "WHERE published_generation=%s AND album_id='al-0'")
+
+    second = finish(db)
+
+    assert build_id(db) != build
+    assert second['generation'] == first['generation'] + 1
+    assert ('album', 'artist 0::renamed album') in rows_by_entity(db)
+    assert e.relationship_status(db, 'catalog-a')['source_catalog_generation'] == generation
+
+
+def test_a_build_staged_before_a_cover_was_renamed_publishes_then_refreshes(relationship_db):
+    db = relationship_db
+    advance(db, batch_size=1)
+    build = build_id(db)
+    assert scalar(db, 'SELECT inputs_ready FROM plugin_lumae_analysis__relationship_builds')
+    generation = republish_catalog(db, RENAME_FIRST_COVER)
+
+    result = finish(db, batch_size=1)
+
+    # It kept its staged inputs, published them, and took the new cover id.
+    assert build_id(db) == build
+    assert rows_by_entity(db)[('album', 'artist 0::album 0')]['coverItemId'] == 'mf-renamed'
+    assert (result['generation'], result['changes']) == (2, 2)
+    status = e.relationship_status(db, 'catalog-a')
+    assert (status['status'], status['source_catalog_generation']) == ('complete', generation)
+    assert status['cursor'] == result['cursor']
+
+
+def test_a_cover_refresh_that_loses_the_catalogue_under_it_is_tried_again(
+        relationship_db, monkeypatch):
+    db = relationship_db
+    first = finish(db)
+    republish_catalog(db, RENAME_FIRST_COVER)
+    original = e._load_relationship_inputs
+
+    def load_then_republish(cur, source):
+        rows = original(cur, source)
+        other = connection_like(db)
+        try:
+            republish_catalog(other)
+        finally:
+            other.close()
+        return rows
+
+    monkeypatch.setattr(e, '_load_relationship_inputs', load_then_republish)
+    result = advance(db, **NO_RESCORING)
+    assert result['status'] == 'queued' and 'changed while refreshing' in result['reason']
+    assert e.relationship_status(db, 'catalog-a')['generation'] == first['generation']
+
+    monkeypatch.setattr(e, '_load_relationship_inputs', original)
+    second = finish(db, **NO_RESCORING)
+    assert second['generation'] == first['generation'] + 1
+    status = e.relationship_status(db, 'catalog-a')
+    assert (status['status'], status['source_catalog_generation']) == ('complete', 3)
+    assert rows_by_entity(db)[('album', 'artist 0::album 0')]['coverItemId'] == 'mf-renamed'
+
+
 def test_failed_publication_keeps_previous_rows_and_cursor_and_resumes(relationship_db, monkeypatch):
     db = relationship_db
     finish(db)

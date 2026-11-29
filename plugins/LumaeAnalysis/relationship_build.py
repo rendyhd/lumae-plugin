@@ -1,12 +1,22 @@
 """Checkpointed relationship preparation with a short atomic publication.
 
 The session advisory lock owns computation, including across checkpoint commits.
-Published rows are never used as scratch space. The catalogue generation, a
-digest of the analysis rows the build reads, AND both epochs pin all
-checkpoints; the final transaction locks and revalidates their source rows.
+Published rows are never used as scratch space. A digest of the catalogue
+rows the build reads, a digest of the analysis rows it reads, AND both epochs
+pin all checkpoints; the final transaction locks and revalidates their source
+rows.
+
+Neither digest holds a generation number, and the catalogue digest leaves out
+the cover ids: a cover is copied into the published rows, it is not scored. A
+catalogue generation that changes nothing the build reads therefore keeps a
+completed build current, and one that only changes cover ids is published by
+``Build.refresh_covers``, which rewrites the cover ids of the published rows
+without scoring anything (RCA 2026-11-27: a music server that renamed the
+cover ids of a few songs a day had every album and artist scored again, 16
+to 38 minutes, for each catalogue generation).
 
 Once a build has staged its inputs it no longer reads the live catalogue or
-analysis: a newer catalogue generation or analysis digest no longer restarts
+analysis: a newer catalogue or analysis digest no longer restarts
 it (SQ.2). It finishes and publishes the generation it started, recording the
 generations it read, and leaves the state queued, so the next build starts
 from the newer inputs. Before, every catalogue change restarted the build from
@@ -31,7 +41,9 @@ from .catalog import CatalogScanError, canonical_json, opaque_cursor
 log = logging.getLogger("lumae.relationships")
 # 2: staged inputs carry each track's analysis id, which scoring reads. A build
 # staged by an older version can't finish here, so it starts again.
-BUILD_FORMAT_VERSION = 2
+# 3: the identity digests the catalogue inputs instead of naming the catalogue
+# generation, and a build records the generation it staged.
+BUILD_FORMAT_VERSION = 3
 CHECKPOINT_SIZE = 16
 
 
@@ -207,15 +219,58 @@ def analysis_inputs_digest(cur, source_id, generation):
     return f"{int(count)}:{digest}"
 
 
+def catalog_inputs_digest(cur, source_id, catalog_generation, analysis_generation):
+    """Digest of the catalogue inputs a relationship build scores.
+
+    The rows and columns ``_load_relationship_inputs`` reads from the
+    catalogue, without the cover ids: which tracks, their album and artist
+    names, and their order in the album. A catalogue generation that carries
+    these unchanged keeps the same digest, so it neither restarts a running
+    build nor requires a rebuild. Cover ids are copied into the published rows
+    and never scored; ``Build.refresh_covers`` follows them.
+    """
+    cur.execute(f"""
+        SELECT encode(sha256(convert_to(COALESCE(
+                   string_agg(row_digest, '' ORDER BY track_id, row_digest), ''), 'UTF8')), 'hex'),
+               count(*)
+          FROM (
+            SELECT tr.track_id,
+                   md5(ROW(tr.track_id, tr.album_id, al.name, al.album_artist_display,
+                           tr.artist_display, tr.disc_number, tr.track_number,
+                           tr.payload->'_lumae'->'album',
+                           tr.payload->'_lumae'->'year')::text) AS row_digest
+              FROM {t('catalog_tracks')} tr
+              JOIN {t('track_analysis_links')} ln
+                ON ln.catalog_instance_id=tr.catalog_instance_id
+               AND ln.projection_generation=%s
+               AND ln.provider_track_id=tr.track_id
+               AND ln.status='ready'
+              JOIN {t('analysis_items')} ai
+                ON ai.catalog_instance_id=ln.catalog_instance_id
+               AND ai.projection_generation=ln.projection_generation
+               AND ai.analysis_id=ln.analysis_id
+              LEFT JOIN {t('catalog_albums')} al
+                ON al.catalog_instance_id=tr.catalog_instance_id
+               AND al.published_generation=tr.published_generation
+               AND al.album_id=tr.album_id
+             WHERE tr.catalog_instance_id=%s AND tr.published_generation=%s
+               AND tr.available=TRUE AND tr.analysis_eligible=TRUE
+            OFFSET 0
+          ) inputs
+    """, (analysis_generation, source_id, catalog_generation))
+    digest, count = cur.fetchone()
+    return f"{int(count)}:{digest}"
+
+
 def input_identity(cur, source_id, lock=False):
     return input_state(cur, source_id, lock=lock)[0]
 
 
 def input_state(cur, source_id, lock=False):
-    """Return ``(identity, analysis_generation)``.
+    """Return ``(identity, analysis_generation, catalog_generation)``.
 
-    The identity pins the catalogue by generation and the analysis by a digest
-    of the rows the build reads, not by the projection generation number.
+    The identity pins the catalogue and the analysis each by a digest of the
+    rows the build reads, not by their generation numbers.
     """
     from .catalog_enrichment import RELATIONSHIP_ALGORITHM_VERSION, RELATIONSHIP_SCORING_REVISION
     cur.execute(f"""
@@ -232,15 +287,17 @@ def input_state(cur, source_id, lock=False):
     if (not row or row[1] != 'active' or row[4] != 'complete'
             or row[7] != 'complete' or int(row[2]) <= 0 or int(row[5]) <= 0):
         raise InputsNotPublished("Waiting for published catalogue and sonic analysis inputs")
-    analysis_generation = int(row[5])
+    catalog_generation, analysis_generation = int(row[2]), int(row[5])
     return {
-        "server_id": row[0], "catalog_generation": int(row[2]), "catalog_epoch": row[3],
+        "server_id": row[0], "catalog_epoch": row[3],
+        "catalog_inputs": catalog_inputs_digest(
+            cur, source_id, catalog_generation, analysis_generation),
         "analysis_inputs": analysis_inputs_digest(cur, source_id, analysis_generation),
         "analysis_epoch": row[6],
         "algorithm_version": RELATIONSHIP_ALGORITHM_VERSION,
         "scoring_revision": RELATIONSHIP_SCORING_REVISION,
         "build_format_version": BUILD_FORMAT_VERSION,
-    }, analysis_generation
+    }, analysis_generation, catalog_generation
 
 
 class Build:
@@ -258,6 +315,10 @@ class Build:
         # identity last read; a staged build finishes on its own inputs.
         self.inputs_staged = False
         self.live_identity = None
+        # The live catalogue generation: the one this step read at its start
+        # (inputs not staged yet are loaded from it), and the one last read.
+        self.catalog_generation = None
+        self.live_catalog_generation = None
         # The phase a checkpoint last logged at INFO: a build's start and each
         # new phase; the checkpoints between are DEBUG (thousands a build).
         self.logged_phase = None
@@ -311,12 +372,14 @@ class Build:
 
     def verify_inputs(self, cur, lock=False):
         try:
-            identity, analysis_generation = input_state(cur, self.source_id, lock=lock)
+            identity, analysis_generation, catalog_generation = input_state(
+                cur, self.source_id, lock=lock)
         except InputsNotPublished as exc:
             # The inputs moved under this build: that restarts it (queued),
             # it is not a build that cannot start.
             raise InputsChanged(str(exc)) from exc
         self.live_identity = identity
+        self.live_catalog_generation = catalog_generation
         if identity == self.identity:
             # An equal digest means the current generation holds the same inputs.
             self.analysis_generation = analysis_generation
@@ -331,9 +394,16 @@ class Build:
         """Whether the live inputs last read are the ones this build used."""
         return self.live_identity is None or self.live_identity == self.identity
 
+    @property
+    def staged_catalog_generation(self):
+        """The catalogue generation whose rows, cover ids among them, this
+        build staged."""
+        return int(self.diagnostics.get("catalog_generation") or self.catalog_generation)
+
     def initialize(self, cur):
-        self.identity, self.analysis_generation = input_state(cur, self.source_id)
-        self.live_identity = self.identity
+        self.identity, self.analysis_generation, self.catalog_generation = input_state(
+            cur, self.source_id)
+        self.live_identity, self.live_catalog_generation = self.identity, self.catalog_generation
         cur.execute(f"SELECT build_id, input_identity, phase, progress, inputs_ready "
                     f"FROM {t('relationship_builds')} WHERE catalog_instance_id=%s",
                     (self.source_id,))
@@ -403,17 +473,21 @@ class Build:
         else:
             with self.timed("input_loading"):
                 loaded_generation = self.analysis_generation
+                loaded_catalog_generation = self.catalog_generation
                 tracks = e._load_relationship_inputs(cur, {
                     "catalog_instance_id": self.source_id,
-                    "catalog": {"generation": self.identity["catalog_generation"]},
+                    "catalog": {"generation": loaded_catalog_generation},
                     "analysis": {"generation": loaded_generation},
                 })
                 self.verify_inputs(cur)
-                # The digest describes the current generation. If a projection
-                # published an identical one and pruned the loaded generation
-                # meanwhile, the load may have read nothing; load again.
+                # The digests describe the current generations. If a projection
+                # or a catalogue scan published an identical one and pruned the
+                # loaded generation meanwhile, the load may have read nothing;
+                # load again.
                 if self.analysis_generation != loaded_generation:
                     raise InputsChanged("Sonic analysis generation advanced while loading inputs")
+                if self.live_catalog_generation != loaded_catalog_generation:
+                    raise InputsChanged("Catalogue generation advanced while loading inputs")
         self.db.commit()
         if inputs_ready:
             # Counted over all staged tracks when they were staged.
@@ -428,6 +502,8 @@ class Build:
         if not inputs_ready:
             with self.timed("input_staging"):
                 self.stage_inputs(cur, tracks, album_keys, artist_keys)
+            # Recorded at publication: the generation of the staged cover ids.
+            self.diagnostics["catalog_generation"] = loaded_catalog_generation
         self.inputs_staged = True
         self.checkpoint(cur)
         cur.execute(f"SELECT entity_type, entity_id FROM {t('relationship_build_entities')} "
@@ -616,7 +692,7 @@ class Build:
                  WHERE catalog_instance_id=%s
             """, (e.RELATIONSHIP_SCHEMA_VERSION, e.RELATIONSHIP_ALGORITHM_VERSION,
                   self.identity['scoring_revision'],
-                  self.identity['catalog_generation'], self.analysis_generation,
+                  self.staged_catalog_generation, self.analysis_generation,
                   generation, head_seq + changes,
                   # Settled with the publication, under its locks: a rebuild
                   # claimed after this commit is not overwritten (see the
@@ -639,6 +715,104 @@ class Build:
             cur.execute(f"UPDATE {t('relationship_builds')} SET phase='complete' "
                         "WHERE catalog_instance_id=%s", (self.source_id,))
         self.checkpoint(cur, 'complete')
+
+    def refresh_covers(self, cur):
+        """Give the published rows the cover ids of the live catalogue generation.
+
+        For a completed build whose inputs are still current while the
+        catalogue has published a newer generation: nothing the build scores
+        changed (the digest matches), but cover ids may have. They are read
+        with the build's own input query, so each album and artist gets the
+        cover a rebuild would give it, and only the rows whose cover ids
+        differ are rewritten and journalled, as one new relationship
+        generation. With no such row, only the catalogue generation the rows
+        stand for is recorded. Returns the number of rows rewritten.
+        """
+        from . import catalog_enrichment as e
+        cur.execute(f"SELECT source_catalog_generation FROM {t('relationship_state')} "
+                    "WHERE catalog_instance_id=%s", (self.source_id,))
+        row = cur.fetchone()
+        generation, analysis_generation = self.live_catalog_generation, self.analysis_generation
+        if not self.inputs_current or row is None or int(row[0]) == generation:
+            self.db.commit()
+            return 0
+        with self.timed("cover_refresh"):
+            covers = e._relationship_entity_covers(e._load_relationship_inputs(cur, {
+                "catalog_instance_id": self.source_id,
+                "catalog": {"generation": generation},
+                "analysis": {"generation": analysis_generation},
+            }))
+            # The load took no lock. Publish under the publication's locks, and
+            # only if the generations just read are still the live ones.
+            self.db.commit()
+            cur.execute("SET LOCAL lock_timeout = '2s'")
+            self.verify_inputs(cur, lock=True)
+            if (not self.inputs_current or self.live_catalog_generation != generation
+                    or self.analysis_generation != analysis_generation):
+                raise InputsChanged(
+                    "Catalogue or sonic analysis changed while refreshing relationship covers")
+            cur.execute(f"SELECT result_generation, epoch, head_seq FROM {t('relationship_state')} "
+                        "WHERE catalog_instance_id=%s FOR UPDATE", (self.source_id,))
+            previous_generation, epoch, head_seq = cur.fetchone()
+            cur.execute(f"SELECT entity_type, entity_id, payload FROM {t('relationship_results')} "
+                        "WHERE catalog_instance_id=%s ORDER BY entity_type, entity_id",
+                        (self.source_id,))
+            rows = cur.fetchall()
+            changed = []
+            for entity_type, entity_id, stored in rows:
+                payload = e._json(stored, {}) or {}
+                refreshed = e._with_relationship_covers(payload, covers)
+                if refreshed is not payload:
+                    changed.append((entity_type, entity_id, canonical_json(refreshed),
+                                    e._fingerprint(refreshed)))
+            result_generation = int(previous_generation) + (1 if changed else 0)
+            if changed:
+                # In the publication's order, so the journal reads the same.
+                execute_values(cur, f"""
+                    INSERT INTO {t('relationship_changes')}
+                        (catalog_instance_id, epoch, seq, generation, entity_type, entity_id,
+                         operation, payload) VALUES %s
+                """, [(self.source_id, epoch, head_seq + number, result_generation,
+                       entity_type, entity_id, 'upsert', payload)
+                      for number, (entity_type, entity_id, payload, _fp)
+                      in enumerate(changed, start=1)],
+                    template="(%s, %s, %s, %s, %s, %s, %s, %s::jsonb)", page_size=500)
+                execute_values(cur, f"""
+                    UPDATE {t('relationship_results')} r
+                       SET payload=v.payload::jsonb, result_fp=v.result_fp, computed_at=now()
+                      FROM (VALUES %s) AS v(catalog_instance_id, entity_type, entity_id,
+                                            payload, result_fp)
+                     WHERE r.catalog_instance_id=v.catalog_instance_id
+                       AND r.entity_type=v.entity_type AND r.entity_id=v.entity_id
+                """, [(self.source_id, *item) for item in changed], page_size=500)
+                cur.execute(f"UPDATE {t('relationship_results')} SET result_generation=%s "
+                            "WHERE catalog_instance_id=%s", (result_generation, self.source_id))
+            cur.execute(f"""
+                UPDATE {t('relationship_state')}
+                   SET source_catalog_generation=%s, result_generation=%s, head_seq=%s,
+                       updated_at=now()
+                 WHERE catalog_instance_id=%s
+            """, (generation, result_generation, head_seq + len(changed), self.source_id))
+            if changed:
+                e.compact_change_journal(
+                    cur, catalog_instance_id=self.source_id, state_table='relationship_state',
+                    changes_table='relationship_changes', epoch_column='epoch',
+                    floor_column='floor_seq', epoch=epoch, head_seq=head_seq + len(changed),
+                    retention_limit=e.change_journal_retention_limit(len(rows)))
+                # What a later step of this completed build answers with.
+                self.diagnostics['result'] = {
+                    **(self.diagnostics.get('result') or {}),
+                    "generation": result_generation, "changes": len(changed),
+                    "cursor": opaque_cursor(self.source_id, epoch, head_seq + len(changed)),
+                }
+                cur.execute(f"UPDATE {t('relationship_builds')} SET progress=%s::jsonb, "
+                            "updated_at=now() WHERE catalog_instance_id=%s AND build_id=%s",
+                            (canonical_json(self.diagnostics), self.source_id, self.build_id))
+        self.db.commit()
+        log.info("relationship covers refreshed source=%s build=%s catalog_generation=%s "
+                 "rows=%s generation=%s", self.source_id, self.build_id, generation,
+                 len(changed), result_generation)
+        return len(changed)
 
     def queued(self, cur, reason='batch_complete'):
         self.checkpoint(cur)
@@ -681,6 +855,9 @@ def run_relationship_build(source_id, *, db, candidate_lookup, progress=None,
             # all this in its own transaction; only a resumed complete build
             # (still 'running' from initialize) is settled here, so a rebuild
             # claimed since (queued) is never overwritten.
+            # A catalogue generation published since with the same inputs may
+            # carry new cover ids: the published rows take them first.
+            build.refresh_covers(cur)
             cur.execute(f"UPDATE {t('relationship_state')} SET status=%s, "
                         "source_analysis_generation=%s, next_retry_at=CASE WHEN %s THEN NULL "
                         "ELSE now() + make_interval(secs => %s) END "

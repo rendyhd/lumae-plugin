@@ -1879,8 +1879,8 @@ def _load_relationship_inputs(cur, source):
     return tracks
 
 
-def _iter_relationship_entities(tracks, completed=()):
-    """Yield fingerprints in stable order, skipping durable checkpoints."""
+def _relationship_groups(tracks):
+    """The input tracks of each album and of each artist, by entity key."""
     album_groups = {}
     artist_groups = {}
     for track in tracks:
@@ -1889,13 +1889,52 @@ def _iter_relationship_entities(tracks, completed=()):
         if track["album"]:
             album_key = f"{artist_key}::{track['album'].lower()}"
             album_groups.setdefault(album_key, []).append(track)
+    return album_groups, artist_groups
+
+
+def _entity_cover(rows, field):
+    return rows[0][field] or min(row["id"] for row in rows)
+
+
+def _relationship_entity_covers(tracks):
+    """The cover id of every album and artist of ``tracks``, by ``(entity
+    type, entity key)``: the one ``_iter_relationship_entities`` gives it."""
+    album_groups, artist_groups = _relationship_groups(tracks)
+    covers = {("album", key): _entity_cover(rows, "track_cover")
+              for key, rows in album_groups.items()}
+    covers.update((("artist", key), _entity_cover(rows, "artist_cover"))
+                  for key, rows in artist_groups.items())
+    return covers
+
+
+def _with_relationship_covers(payload, covers):
+    """``payload`` (a published relationship row) with the cover ids of its
+    entity and of its candidates as ``covers`` has them; the same object when
+    none differs. An entity ``covers`` does not hold keeps its cover id."""
+    kind = payload.get("entity_type")
+    key_name = "albumKey" if kind == "album" else "artistKey"
+    own = covers.get((kind, payload.get("entity_id")), payload.get("coverItemId"))
+    candidates = payload.get("candidates") or []
+    patched = [
+        {**candidate, "coverItemId": covers.get((kind, candidate.get(key_name)),
+                                                candidate.get("coverItemId"))}
+        for candidate in candidates
+    ]
+    if own == payload.get("coverItemId") and patched == candidates:
+        return payload
+    return {**payload, "coverItemId": own, "candidates": patched}
+
+
+def _iter_relationship_entities(tracks, completed=()):
+    """Yield fingerprints in stable order, skipping durable checkpoints."""
+    album_groups, artist_groups = _relationship_groups(tracks)
     for key, rows in sorted(album_groups.items()):
         if ("album", key) not in completed:
             yield "album", {
                 "key": key,
                 "album": rows[0]["album"],
                 "artist": rows[0]["artist"],
-                "cover": rows[0]["track_cover"] or min(row["id"] for row in rows),
+                "cover": _entity_cover(rows, "track_cover"),
                 "fingerprint": _album_fingerprint(key, rows),
             }
     for key, rows in sorted(artist_groups.items()):
@@ -1903,7 +1942,7 @@ def _iter_relationship_entities(tracks, completed=()):
             yield "artist", {
                 "key": key,
                 "artist": rows[0]["artist"],
-                "cover": rows[0]["artist_cover"] or min(row["id"] for row in rows),
+                "cover": _entity_cover(rows, "artist_cover"),
                 "fingerprint": _artist_fingerprint(key, rows),
             }
 

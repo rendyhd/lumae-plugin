@@ -66,12 +66,30 @@ reconciliation event and kept the watchdog's active cadence). An unavailable ind
 retains the input/fingerprint checkpoints and uses the existing deferred-index
 retry policy. Ordinary failures retain saved work and use existing failure backoff.
 
-Checkpoints are pinned to source identity, both input generations, both epochs,
-algorithm version and checkpoint format version. A changed identity discards the
+Checkpoints are pinned to source identity, a digest of the catalogue rows and a
+digest of the analysis rows the build reads, both epochs, algorithm version and
+checkpoint format version. A changed identity discards the
 old scratch build and starts a new one; from SQ.2 (1.9.0) a build that has staged
-its inputs keeps them when only the catalogue or analysis generation changes, and
+its inputs keeps them when only the catalogue or analysis inputs change, and
 a changed epoch, server or algorithm still restarts it. Partially completed work never becomes
 a public relationship generation.
+
+Neither digest holds a generation number. The catalogue digest
+(`catalog_inputs_digest`) covers what `_load_relationship_inputs` reads from the
+catalogue for the tracks it loads: track, album, album and artist names, disc and
+track number, and the `_lumae` album and year. It leaves out the cover ids, which
+are copied into the published rows and never scored. So a catalogue generation
+that changes none of these keeps a completed build current: its next step records
+the new generation and scores nothing. If the generation changed cover ids,
+that step (`Build.refresh_covers`) reads the covers with the build's own input
+query, rewrites only the published rows whose own or candidate cover ids differ,
+journals them as one new relationship generation, and records the catalogue
+generation. Before this, the identity named the catalogue generation, and a music
+server that renamed the cover ids of a few songs a day (Navidrome gives a song's
+cover id a content hash the first time the cover is asked for) had every album
+and artist scored again for each catalogue generation, 16 to 38 minutes on a
+38,000-song library, to publish a few dozen changed rows (RCA 2026-11-27).
+A step that only refreshes covers still waits for W2's spacing, below.
 
 ## Publication and cleanup
 

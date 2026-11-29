@@ -34,10 +34,58 @@ def test_unpublished_inputs_are_their_own_kind_of_input_change():
 
 def test_inputs_unpublished_under_a_running_build_restart_it_as_before():
     build = rb.Build(None, 'catalog-a', None, 8, 10)
-    build.identity, build.inputs_staged = {'catalog_generation': 1}, True
+    build.identity, build.inputs_staged = {'catalog_inputs': '0:none'}, True
     with pytest.raises(rb.InputsChanged) as raised:
         build.verify_inputs(_Cursor(UNPUBLISHED))
     assert not isinstance(raised.value, rb.InputsNotPublished)
+
+
+def _track(track_id, artist, album, track_cover=None, artist_cover=None):
+    return {'id': track_id, 'artist': artist, 'album': album,
+            'track_cover': track_cover, 'artist_cover': artist_cover}
+
+
+def test_entity_covers_are_the_ones_the_fingerprints_carry(monkeypatch):
+    tracks = [
+        _track('t2', 'Ann', 'One', track_cover='mf-2', artist_cover='ar-ann'),
+        _track('t1', 'Ann', 'One', track_cover='mf-1', artist_cover='ar-ann'),
+        _track('t4', 'Bob', 'Two'),
+        _track('t3', 'Bob', None),
+    ]
+    monkeypatch.setattr(e, '_album_fingerprint', lambda key, rows: {})
+    monkeypatch.setattr(e, '_artist_fingerprint', lambda key, rows: {})
+    covers = e._relationship_entity_covers(tracks)
+    # The first input track's cover, else the smallest track id.
+    assert covers == {('album', 'ann::one'): 'mf-2', ('album', 'bob::two'): 't4',
+                      ('artist', 'ann'): 'ar-ann', ('artist', 'bob'): 't3'}
+    assert covers == {(kind, entity['key']): entity['cover']
+                      for kind, entity in e._iter_relationship_entities(tracks)}
+
+
+def test_published_rows_take_new_cover_ids_and_nothing_else():
+    album = {'entity_type': 'album', 'entity_id': 'ann::one', 'album': 'One', 'artist': 'Ann',
+             'coverItemId': 'mf-2', 'algorithm_version': 1,
+             'candidates': [{'albumKey': 'bob::two', 'album': 'Two', 'artist': 'Bob',
+                             'coverItemId': 't4', 'score': 0.25, 'reasons': ['core']}]}
+    artist = {'entity_type': 'artist', 'entity_id': 'ann', 'artist': 'Ann',
+              'coverItemId': 'ar-ann', 'algorithm_version': 1,
+              'candidates': [{'artistKey': 'bob', 'artist': 'Bob', 'coverItemId': 't3',
+                              'score': 0.5, 'reasons': []}]}
+    same = {('album', 'ann::one'): 'mf-2', ('album', 'bob::two'): 't4',
+            ('artist', 'ann'): 'ar-ann', ('artist', 'bob'): 't3'}
+    assert e._with_relationship_covers(album, same) is album
+    assert e._with_relationship_covers(artist, same) is artist
+    # An entity the catalogue no longer names keeps the cover id it has.
+    assert e._with_relationship_covers(album, {}) is album
+
+    renamed = {**same, ('album', 'bob::two'): 'mf-4_hash', ('artist', 'ann'): 'ar-ann_hash',
+               # An artist key equal to an album's is another entity.
+               ('artist', 'bob::two'): 'never'}
+    refreshed = e._with_relationship_covers(album, renamed)
+    assert refreshed == {**album, 'candidates': [{**album['candidates'][0],
+                                                  'coverItemId': 'mf-4_hash'}]}
+    assert album['candidates'][0]['coverItemId'] == 't4'  # the stored row is not edited
+    assert e._with_relationship_covers(artist, renamed) == {**artist, 'coverItemId': 'ar-ann_hash'}
 
 
 def test_the_budget_clock_starts_after_loading_not_at_construction():
