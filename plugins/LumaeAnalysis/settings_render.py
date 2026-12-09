@@ -563,8 +563,12 @@ def render_source_preparation_sections(batch_size):
             profile_status = "Preparing"
             profile_status_class = "lumae-source-state-working"
         elif int(counts["failed"]) > 0 and queueable == 0:
-            profile_status = "Needs attention"
-            profile_status_class = "lumae-source-state-danger"
+            if backfill_error:
+                profile_status = "Needs attention"
+                profile_status_class = "lumae-source-state-danger"
+            else:
+                profile_status = "Complete"
+                profile_status_class = "lumae-source-state-ready"
         elif total == 0:
             profile_status = "Waiting for library"
             profile_status_class = "lumae-source-state-working"
@@ -630,11 +634,13 @@ def render_source_preparation_sections(batch_size):
               </div>
               <p class="lumae-help"><strong>{ready:,} of {total:,} volume and ramp profiles ready.</strong>
                 {counts['pending']:,} pending; {queueable:,} need analysis;
-                {counts['failed']:,} failed; {counts['skipped']:,} skipped.
+                {counts['failed']:,} skipped or failed; {counts['skipped']:,} no file.
                 Background worker: {_pkg.escape(backfill_status.replace('_', ' '))}.</p>
-              <p class="lumae-help">These profiles power volume normalization and SmoothFade
-                ramps. They are prepared from audio waveforms in the background and do not block
-                library sync, AudioMuse source analysis, or Lumae relationships.</p>
+              <p class="lumae-help">These profiles power Loudness analysis (volume normalization)
+                and Edge profiles (SmoothFade transitions) in Lumae. They are prepared from audio
+                waveforms in the background and do not block library sync, AudioMuse source
+                analysis, or Lumae relationships. Queued songs are prioritized on demand, and
+                unmeasurable tracks play normally with safe defaults.</p>
               {f'<p class="lumae-notice lumae-notice-error">Volume and ramp preparation: {_pkg.escape(_pkg.redact_stored_error(backfill_error))}</p>' if backfill_error else ''}
               <form class="lumae-form" method="post">
                 {hidden}
@@ -681,9 +687,10 @@ def render_source_preparation_sections(batch_size):
         data-lumae-active="{str(active_work).lower()}">
         <span class="lumae-section-priority lumae-section-optional">3 - Automatic background</span>
         <h3>3. Volume &amp; ramp status</h3>
-        <p class="lumae-action-copy">Loudness profiles normalize volume and MixRamp profiles power
-          SmoothFade. Their progress is independent from library readiness, AudioMuse source
-          analysis, and the similar-album/artist relationship build.</p>
+        <p class="lumae-action-copy">Loudness profiles power volume normalization and edge
+          profiles power SmoothFade transitions in Lumae. They build automatically in the
+          background independently of library sync, AudioMuse source analysis, and similar albums
+          &amp; artists.</p>
         {''.join(waveform_cards)}
       </section>
     """

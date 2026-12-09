@@ -7789,6 +7789,12 @@ def test_database_state_snapshot_is_source_scoped_and_generation_aware():
                 self.result = [(1, 4)]
             elif "AS mapping_rows" in normalized:
                 self.result = [(950, 850, 850, 840, 700, 725)]
+            elif "to_regclass(" in normalized:
+                self.result = [(True,)]
+            elif "FROM plugin_lumae_analysis__edge_profiles" in normalized:
+                self.result = [(500, 2, 0, 3)]
+            elif "FROM plugin_lumae_analysis__loudness_tracks" in normalized:
+                self.result = [(520, 4, 1)]
             else:
                 raise AssertionError(f"Unexpected diagnostic query: {normalized}")
 

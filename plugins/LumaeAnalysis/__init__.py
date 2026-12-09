@@ -142,6 +142,7 @@ from .provider_identity_rekey import read_transition_manifest, refresh_audiomuse
 from .profile_publication import (
     RETRY_ARMED_SQL,
     RETRY_LIMIT,
+    REVISION_FAILURES,
     admit_attempts,
     backfill_due_sql,
     complete_attempt,
@@ -3488,6 +3489,26 @@ def catalog_health():
                         admission[stream] = stream_admission
                     readiness["admission"] = admission
                     server["v3_readiness"] = readiness
+            enrichment_status = None
+            if catalog_instance_id:
+                try:
+                    enrichment_status = status_model.read_enrichment_status(
+                        db,
+                        server,
+                        edges_enabled=edge_profiles_enabled(),
+                        maintenance_paused=maintenance_paused(),
+                        heavy_work=heavy_work_setting(),
+                        revision_failures=REVISION_FAILURES,
+                        worker_online_seconds=runner.WORKER_ONLINE_SECONDS,
+                        read_runner_states=runner.read_states,
+                    )
+                except Exception:
+                    _rollback_if_possible(db)
+                    logger.debug(
+                        "lumae_analysis could not read enrichment status for %s",
+                        catalog_instance_id,
+                        exc_info=True,
+                    )
             # 1.6.0 (JF.8), additive: the server Id bound to this catalogue
             # (Jellyfin) and the version the identity guard last verified, so
             # the app can cross-check the server it signed in to.
@@ -3495,6 +3516,11 @@ def catalog_health():
                 **server,
                 "provider_server_id": server.get("provider_server_id"),
                 "provider_version": (transition or {}).get("current_provider_version"),
+                **(
+                    {"enrichment_status": enrichment_status}
+                    if enrichment_status is not None
+                    else {}
+                ),
             }
             guarded_servers.append(server)
         servers = guarded_servers

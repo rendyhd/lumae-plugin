@@ -562,3 +562,364 @@ def profile_counts(db, source):
     if source.get("rebind_status") != "active" or catalog.get("status") != "complete":
         return None
     return read_summary(db, source)["profiles"]
+
+
+# ---- enrichment status (health API, read-only & summary-backed) -----------
+
+_ENRICHMENT_ACTIONS = frozenset((
+    "profile_backfill",
+    "edge_backfill",
+    "loudness_backfill",
+    "relationships",
+    "interactive",
+))
+
+
+def _runner_enrichment_summary(runners, *, maintenance_paused, heavy_work, worker_online_seconds):
+    if maintenance_paused:
+        return {"state": "paused", "current_action": None, "waiting_reason": None}
+    by_role = {str(row.get("role")): row for row in (runners or [])}
+
+    def _is_online(row):
+        if not row:
+            return False
+        age = row.get("heartbeat_age_seconds")
+        return age is not None and float(age) < float(worker_online_seconds)
+
+    online = [row for row in by_role.values() if _is_online(row)]
+    for row in online:
+        action = row.get("current_action")
+        if action in _ENRICHMENT_ACTIONS:
+            return {"state": "working", "current_action": str(action), "waiting_reason": None}
+
+    heavy_role = "server" if heavy_work == "server" else "worker"
+    heavy = by_role.get(heavy_role)
+    if _is_online(heavy):
+        if heavy.get("mode") == "waiting_host":
+            return {
+                "state": "waiting_for_audiomuse",
+                "current_action": None,
+                "waiting_reason": str(heavy.get("reason") or "") or None,
+            }
+        return {"state": "idle", "current_action": None, "waiting_reason": None}
+    if heavy_work != "server":
+        return {"state": "no_worker", "current_action": None, "waiting_reason": None}
+    return {"state": "idle", "current_action": None, "waiting_reason": None}
+
+
+def _pass_state(
+    *,
+    total,
+    remaining,
+    failed_retrying,
+    pass_status,
+    active_now,
+    runner_state,
+    paused,
+    disabled=False,
+):
+    if disabled:
+        return "disabled"
+    if total <= 0:
+        return "not_started"
+    if pass_status == "waiting_runtime":
+        return "unavailable"
+    if remaining <= 0 and failed_retrying <= 0 and not active_now:
+        return "complete"
+    if paused:
+        return "paused"
+    if runner_state == "waiting_for_audiomuse":
+        return "waiting_for_audiomuse"
+    if active_now or pass_status == "running":
+        return "working"
+    if remaining > 0:
+        return "queued"
+    return "retrying"
+
+
+def build_enrichment_status(
+    *,
+    eligible_tracks,
+    catalog_generation,
+    profiles_summary,
+    waveform_revision_failed,
+    waveform_transient_failed,
+    profile_backfill_status,
+    edges_enabled,
+    edge_ready,
+    edge_active,
+    edge_failed,
+    edge_unsupported,
+    edge_backfill_status,
+    loudness_ready,
+    loudness_parked,
+    loudness_retrying,
+    loudness_backfill_status,
+    loudness_reconciled_generation,
+    runners,
+    maintenance_paused,
+    heavy_work,
+    worker_online_seconds,
+):
+    """Pure projection of per-pass enrichment progress and permanently skipped counts.
+
+    Consumed by ``/api/catalog/health`` so clients can distinguish active
+    background analysis from failures and permanently skipped files (silent,
+    unsupported or over-length tracks) from incomplete work.
+    """
+    runner_info = _runner_enrichment_summary(
+        runners,
+        maintenance_paused=maintenance_paused,
+        heavy_work=heavy_work,
+        worker_online_seconds=worker_online_seconds,
+    )
+    runner_state = runner_info["state"]
+    current_action = runner_info["current_action"]
+
+    wf_total = int(
+        (profiles_summary or {}).get("total_with_files")
+        if profiles_summary is not None
+        else eligible_tracks or 0
+    )
+    wf_ready = min(wf_total, int((profiles_summary or {}).get("ready_current") or 0))
+    wf_pending = int((profiles_summary or {}).get("pending") or 0)
+    wf_skipped = min(max(0, wf_total - wf_ready), max(0, int(waveform_revision_failed or 0)))
+    wf_retrying = min(
+        max(0, wf_total - wf_ready - wf_skipped),
+        max(0, int(waveform_transient_failed or 0)),
+    )
+    wf_remaining = max(0, wf_total - wf_ready - wf_skipped - wf_retrying)
+    wf_state = _pass_state(
+        total=wf_total,
+        remaining=wf_remaining,
+        failed_retrying=wf_retrying,
+        pass_status=profile_backfill_status,
+        active_now=(current_action == "profile_backfill" or wf_pending > 0),
+        runner_state=runner_state,
+        paused=maintenance_paused,
+    )
+
+    total = max(int(eligible_tracks or 0), wf_total)
+    e_ready = min(total, max(0, int(edge_ready or 0)))
+    e_active = max(0, int(edge_active or 0))
+    if not edges_enabled:
+        edge_info = {
+            "state": "disabled",
+            "total": total,
+            "ready": e_ready,
+            "remaining": 0,
+            "skipped_permanent": 0,
+            "failed_retrying": 0,
+        }
+    else:
+        # Tracks permanently skipped during waveform extraction cannot have an edge profile either.
+        e_skipped = min(
+            max(0, total - e_ready),
+            wf_skipped + max(0, int(edge_unsupported or 0)),
+        )
+        e_retrying = min(
+            max(0, total - e_ready - e_skipped),
+            max(0, int(edge_failed or 0)),
+        )
+        e_remaining = max(0, total - e_ready - e_skipped - e_retrying)
+        e_state = _pass_state(
+            total=total,
+            remaining=e_remaining,
+            failed_retrying=e_retrying,
+            pass_status=edge_backfill_status,
+            active_now=(current_action == "edge_backfill" or e_active > 0),
+            runner_state=runner_state,
+            paused=maintenance_paused,
+        )
+        edge_info = {
+            "state": e_state,
+            "total": total,
+            "ready": e_ready,
+            "remaining": e_remaining,
+            "skipped_permanent": e_skipped,
+            "failed_retrying": e_retrying,
+        }
+
+    l_ready = min(total, max(0, int(loudness_ready or 0)))
+    l_retrying = min(max(0, total - l_ready), max(0, int(loudness_retrying or 0)))
+    l_known_parked = min(
+        max(0, total - l_ready - l_retrying),
+        max(0, int(loudness_parked or 0)),
+    )
+    # Once loudness backfill has completed for the current catalogue generation
+    # (and earlier passes it waits on are done), any leftover eligible tracks
+    # are intentionally unmeasured (e.g. >109 min too_long files).
+    loudness_pass_done = (
+        loudness_backfill_status == "complete"
+        and catalog_generation is not None
+        and loudness_reconciled_generation is not None
+        and int(loudness_reconciled_generation) == int(catalog_generation)
+        and (not edges_enabled or edge_backfill_status == "complete" or edge_info["remaining"] == 0)
+        and (profile_backfill_status == "complete" or wf_remaining == 0)
+    )
+    if loudness_pass_done:
+        l_skipped = max(0, total - l_ready - l_retrying)
+        l_remaining = 0
+    else:
+        l_skipped = l_known_parked
+        l_remaining = max(0, total - l_ready - l_skipped - l_retrying)
+    l_state = _pass_state(
+        total=total,
+        remaining=l_remaining,
+        failed_retrying=l_retrying,
+        pass_status=loudness_backfill_status,
+        active_now=(current_action == "loudness_backfill"),
+        runner_state=runner_state,
+        paused=maintenance_paused,
+    )
+
+    return {
+        "runner": runner_info,
+        "waveforms": {
+            "state": wf_state,
+            "total": wf_total,
+            "ready": wf_ready,
+            "remaining": wf_remaining,
+            "skipped_permanent": wf_skipped,
+            "failed_retrying": wf_retrying,
+        },
+        "edges": edge_info,
+        "loudness": {
+            "state": l_state,
+            "total": total,
+            "ready": l_ready,
+            "remaining": l_remaining,
+            "skipped_permanent": l_skipped,
+            "failed_retrying": l_retrying,
+        },
+    }
+
+
+def read_enrichment_status(
+    db,
+    source,
+    *,
+    edges_enabled,
+    maintenance_paused,
+    heavy_work,
+    revision_failures,
+    worker_online_seconds,
+    read_runner_states,
+):
+    """Read-only, zero-commit, summary-backed enrichment status for one active source.
+
+    Never scans ``catalog_tracks`` or ``track_analysis_links`` and never writes
+    or commits. Uses primary-key and partial-index reads only.
+    """
+    catalog = source.get("catalog") or {}
+    catalog_instance_id = source.get("catalog_instance_id")
+    if (
+        not catalog_instance_id
+        or source.get("rebind_status") != "active"
+        or catalog.get("status") != "complete"
+    ):
+        return None
+    summary = read_summary(db, source)
+    profiles_summary = summary.get("profiles")
+    coverage = summary.get("coverage")
+    entity_counts = catalog.get("entity_counts") or {}
+    published_tracks = entity_counts.get("track")
+    if published_tracks is None:
+        published_tracks = entity_counts.get("tracks")
+    eligible_tracks = (
+        int(coverage[0])
+        if coverage is not None
+        else (
+            int(profiles_summary["total_with_files"])
+            if profiles_summary is not None
+            else int(published_tracks or 0)
+        )
+    )
+    revision_list = sorted(revision_failures)
+    cur = db.cursor()
+    try:
+        runners = read_runner_states(cur)
+        cur.execute(
+            f"""
+            SELECT
+                (SELECT status FROM {t('profile_backfill_state')}
+                  WHERE catalog_instance_id=%s),
+                (SELECT status FROM {t('edge_backfill_state')}
+                  WHERE catalog_instance_id=%s),
+                (SELECT status FROM {t('loudness_backfill_state')}
+                  WHERE catalog_instance_id=%s),
+                (SELECT reconciled_generation FROM {t('loudness_backfill_state')}
+                  WHERE catalog_instance_id=%s)
+            """,
+            (catalog_instance_id,) * 4,
+        )
+        pb_status, eb_status, lb_status, lb_gen = cur.fetchone() or (None, None, None, None)
+
+        cur.execute(
+            f"""
+            SELECT
+                count(*) FILTER (WHERE retry_category = ANY(%s)),
+                count(*) FILTER (WHERE retry_category IS NULL OR retry_category <> ALL(%s))
+              FROM {t('source_profiles')}
+             WHERE catalog_instance_id=%s
+               AND status IN ('failed', 'skipped_no_file')
+            """,
+            (revision_list, revision_list, catalog_instance_id),
+        )
+        wf_rev_failed, wf_trans_failed = cur.fetchone() or (0, 0)
+
+        cur.execute(
+            f"""
+            SELECT
+                (SELECT count(*) FROM {t('edge_profiles')}
+                  WHERE catalog_instance_id=%s),
+                (SELECT count(*) FROM {t('edge_profile_jobs')}
+                  WHERE catalog_instance_id=%s AND status IN ('pending', 'running')),
+                (SELECT count(*) FROM {t('edge_profile_jobs')}
+                  WHERE catalog_instance_id=%s AND status='failed'),
+                (SELECT count(*) FROM {t('edge_profile_jobs')}
+                  WHERE catalog_instance_id=%s AND status='unsupported')
+            """,
+            (catalog_instance_id,) * 4,
+        )
+        e_ready, e_active, e_failed, e_unsupported = cur.fetchone() or (0, 0, 0, 0)
+
+        cur.execute(
+            f"""
+            SELECT
+                (SELECT count(*) FROM {t('loudness_tracks')}
+                  WHERE catalog_instance_id=%s),
+                (SELECT count(*) FROM {t('loudness_attempts')}
+                  WHERE catalog_instance_id=%s AND next_attempt_at='infinity'::timestamp),
+                (SELECT count(*) FROM {t('loudness_attempts')}
+                  WHERE catalog_instance_id=%s AND next_attempt_at<'infinity'::timestamp)
+            """,
+            (catalog_instance_id,) * 3,
+        )
+        l_ready, l_parked, l_retrying = cur.fetchone() or (0, 0, 0)
+    finally:
+        cur.close()
+
+    return build_enrichment_status(
+        eligible_tracks=eligible_tracks,
+        catalog_generation=catalog.get("generation"),
+        profiles_summary=profiles_summary,
+        waveform_revision_failed=wf_rev_failed,
+        waveform_transient_failed=wf_trans_failed,
+        profile_backfill_status=pb_status,
+        edges_enabled=edges_enabled,
+        edge_ready=e_ready,
+        edge_active=e_active,
+        edge_failed=e_failed,
+        edge_unsupported=e_unsupported,
+        edge_backfill_status=eb_status,
+        loudness_ready=l_ready,
+        loudness_parked=l_parked,
+        loudness_retrying=l_retrying,
+        loudness_backfill_status=lb_status,
+        loudness_reconciled_generation=lb_gen,
+        runners=runners,
+        maintenance_paused=maintenance_paused,
+        heavy_work=heavy_work,
+        worker_online_seconds=worker_online_seconds,
+    )

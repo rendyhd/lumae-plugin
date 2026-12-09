@@ -83,6 +83,8 @@ _OPERATION_BY_SECTION = {
     "analysis items": "analysis_items_summary",
     "analysis groups": "analysis_groups_summary",
     "waveform profiles": "waveform_profiles_summary",
+    "edge profiles": "edge_profiles_summary",
+    "loudness profiles": "loudness_profiles_summary",
     "preparation workflow": "preparation_workflow_summary",
     "profile backfill workflow": "profile_backfill_workflow_summary",
     "analysis run workflow": "analysis_runs_summary",
@@ -614,6 +616,69 @@ def _profile_state(db, source, errors, diagnostics):
     }
 
 
+def _edge_and_loudness_state(db, source, errors, diagnostics):
+    """Bounded read-only counts for edge profiles and standalone loudness."""
+    catalog_instance_id = source["catalog_instance_id"]
+
+    def _read_edges(cur):
+        cur.execute(
+            "SELECT to_regclass(%s) IS NOT NULL AND to_regclass(%s) IS NOT NULL",
+            (table("edge_profiles"), table("edge_profile_jobs")),
+        )
+        exists = cur.fetchone()
+        if not exists or not exists[0]:
+            return None
+        cur.execute(
+            f"""
+            SELECT (SELECT count(*) FROM {table("edge_profiles")}
+                     WHERE catalog_instance_id=%s),
+                   (SELECT count(*) FROM {table("edge_profile_jobs")}
+                     WHERE catalog_instance_id=%s AND status IN ('pending', 'running')),
+                   (SELECT count(*) FROM {table("edge_profile_jobs")}
+                     WHERE catalog_instance_id=%s AND status='failed'),
+                   (SELECT count(*) FROM {table("edge_profile_jobs")}
+                     WHERE catalog_instance_id=%s AND status='unsupported')
+            """,
+            (catalog_instance_id,) * 4,
+        )
+        return cur.fetchone() or (0, 0, 0, 0)
+
+    def _read_loudness(cur):
+        cur.execute(
+            "SELECT to_regclass(%s) IS NOT NULL AND to_regclass(%s) IS NOT NULL",
+            (table("loudness_tracks"), table("loudness_attempts")),
+        )
+        exists = cur.fetchone()
+        if not exists or not exists[0]:
+            return None
+        cur.execute(
+            f"""
+            SELECT (SELECT count(*) FROM {table("loudness_tracks")}
+                     WHERE catalog_instance_id=%s),
+                   (SELECT count(*) FROM {table("loudness_attempts")}
+                     WHERE catalog_instance_id=%s AND next_attempt_at='infinity'::timestamp),
+                   (SELECT count(*) FROM {table("loudness_attempts")}
+                     WHERE catalog_instance_id=%s AND next_attempt_at<'infinity'::timestamp)
+            """,
+            (catalog_instance_id,) * 3,
+        )
+        return cur.fetchone() or (0, 0, 0)
+
+    edge_row = _run(db, errors, diagnostics, "edge profiles", _read_edges)
+    loudness_row = _run(db, errors, diagnostics, "loudness profiles", _read_loudness)
+    edges = (
+        None
+        if edge_row is None
+        else _counts(("published", "active", "failed", "unsupported"), edge_row)
+    )
+    loudness = (
+        None
+        if loudness_row is None
+        else _counts(("published", "parked", "retrying"), loudness_row)
+    )
+    return {"edges": edges, "loudness": loudness}
+
+
 def _workflow_state(db, source, errors, diagnostics):
     catalog_instance_id = source["catalog_instance_id"]
     preparation = _fetchone(
@@ -895,6 +960,7 @@ def collect_database_state(
             items = _analysis_item_state(db, source, source_errors, source_diagnostics)
             groups = _group_state(db, source, source_errors, source_diagnostics)
             profiles = _profile_state(db, source, source_errors, source_diagnostics)
+            enrichment = _edge_and_loudness_state(db, source, source_errors, source_diagnostics)
             workflow = _workflow_state(db, source, source_errors, source_diagnostics)
             journals = _journal_state(db, source, source_errors, source_diagnostics)
             core = _core_state(db, compatibility, source, source_errors, source_diagnostics)
@@ -918,6 +984,7 @@ def collect_database_state(
                     "links": links,
                     "items": {**items, **groups},
                     "profiles": profiles,
+                    "enrichment": enrichment,
                     "workflow": workflow,
                     "journals": journals,
                     "core": core,
@@ -967,6 +1034,11 @@ def _timestamp(value):
     if hasattr(value, "isoformat"):
         value = value.isoformat().replace("+00:00", "Z")
     return escape(str(value))
+
+
+def _nonzero_tone(value, tone):
+    """Apply warning/danger colour only when a count is actually above zero."""
+    return tone if (value is not None and int(value) > 0) else ""
 
 
 def _metric(label, value, tone=""):
@@ -1060,6 +1132,45 @@ _CATEGORY_RETRY_TEXT = {
 }
 
 
+_CATEGORY_FRIENDLY_LABELS = {
+    "silent_audio": "silent audio",
+    "unsupported_media": "unsupported audio format",
+    "resource_limit": "file exceeds analyzer limit",
+    "media_error": "unreadable or corrupt audio",
+    "download_unavailable": "server download unavailable",
+    "media_unavailable": "media file unavailable",
+    "analysis_timeout": "analysis timed out",
+    "analysis_error": "analysis error",
+    "analysis_crash": "analyzer stopped unexpectedly",
+    "queue_unavailable": "queue busy",
+}
+
+
+def _skipped_inline_note(categories, enrichment=None):
+    """Plain-English summary of permanently skipped tracks shown inline (not buried in details)."""
+    parts = []
+    if categories:
+        revision_rows = [row for row in categories if row.get("retry") == "revision" and int(row.get("tracks") or 0) > 0]
+        if revision_rows:
+            reasons = ", ".join(
+                f"{_CATEGORY_FRIENDLY_LABELS.get(str(row['category']), str(row['category']).replace('_', ' '))} ({_number(row['tracks'])})"
+                for row in revision_rows
+            )
+            parts.append(f"Skipped waveform tracks: {reasons}")
+    edges = (enrichment or {}).get("edges") or {}
+    if edges.get("unsupported"):
+        parts.append(f"Edge profiles unsupported: {_number(edges['unsupported'])}")
+    loudness = (enrichment or {}).get("loudness") or {}
+    if loudness.get("parked"):
+        parts.append(f"Loudness skipped on current file: {_number(loudness['parked'])}")
+    if not parts:
+        return ""
+    return (
+        f'<p class="db-muted">{escape(" · ".join(parts))}. '
+        "These tracks play normally with safe defaults and are only retried if the file changes.</p>"
+    )
+
+
 def _failure_category_list(categories):
     if categories is None:
         return f'<p class="db-muted">Failure categories: {UNAVAILABLE_TEXT}.</p>'
@@ -1114,6 +1225,7 @@ def _source_html(source):
     links = source["links"]
     items = source["items"]
     profiles = source["profiles"]
+    enrichment = source.get("enrichment") or {}
     core = source["core"]
     journals = source["journals"]
     workflow = source["workflow"]
@@ -1179,7 +1291,7 @@ def _source_html(source):
         if analysis_runs is None
         else ", ".join(
             f"{row['status']}: {_number(row['count'])}" for row in analysis_runs
-        ) or "none recorded"
+        ) or "none yet (runs automatically after AudioMuse analysis jobs)"
     )
     profile_note = ""
     if profiles.get("schedulable") is False:
@@ -1198,8 +1310,13 @@ def _source_html(source):
         if state and state.get("last_error"):
             errors.append({"section": label, "message": state["last_error"]})
 
+    chromaprint_tone = (
+        "ready"
+        if chromaprint is not None and core_mapped and _percent(chromaprint, core_mapped) >= 99.0
+        else "pending"
+    )
     chromaprint_metric = (
-        _metric("Chromaprint fingerprints", _number(chromaprint), "pending")
+        _metric("Chromaprint fingerprints", _number(chromaprint), chromaprint_tone)
         if chromaprint is not None
         else _metric(
             "Chromaprint",
@@ -1211,6 +1328,32 @@ def _source_html(source):
         if chromaprint is not None
         else ""
     )
+    canonical_ids = core.get("canonical_analysis_ids")
+    shared_recordings_note = ""
+    if (
+        isinstance(core_mapped, int)
+        and isinstance(canonical_ids, int)
+        and core_mapped > canonical_ids
+    ):
+        shared_count = core_mapped - canonical_ids
+        shared_recordings_note = (
+            f'<p class="db-muted">{_number(shared_count)} duplicate or shared '
+            "recordings reuse an existing analysis (this is normal, not missing analysis).</p>"
+        )
+    edges_data = enrichment.get("edges")
+    loudness_data = enrichment.get("loudness")
+    eligible_total = profiles.get("eligible_tracks")
+    edge_meter = (
+        _meter("Published edge profiles (SmoothFade)", edges_data.get("published"), eligible_total)
+        if edges_data is not None
+        else ""
+    )
+    loudness_meter = (
+        _meter("Published loudness profiles", loudness_data.get("published"), eligible_total)
+        if loudness_data is not None
+        else ""
+    )
+    skipped_inline_note = _skipped_inline_note(profiles.get("failure_categories"), enrichment)
 
     return f"""
       <article class="db-source">
@@ -1257,11 +1400,11 @@ def _source_html(source):
           </div>
           {_meter("Usable sonic coverage", links["usable"], tracks)}
           <div class="db-metrics">
-            {_metric("Usable links", _count(links["usable"]), "ready")}
-            {_metric("Verified", _count(links["verified"]), "ready")}
-            {_metric("Provisional", _count(links["provisional"]), "pending")}
-            {_metric("Pending", _count(links["pending"]), "pending")}
-            {_metric("Usable but flagged", _count(links["suspect"]), "danger")}
+            {_metric("Usable links", _count(links["usable"]), _nonzero_tone(links["usable"], "ready"))}
+            {_metric("Verified", _count(links["verified"]), _nonzero_tone(links["verified"], "ready"))}
+            {_metric("Provisional", _count(links["provisional"]), _nonzero_tone(links["provisional"], "pending"))}
+            {_metric("Pending", _count(links["pending"]), _nonzero_tone(links["pending"], "pending"))}
+            {_metric("Usable but flagged", _count(links["suspect"]), _nonzero_tone(links["suspect"], "danger"))}
             {_metric("Missing", _count(links["missing"]))}
           </div>
           <div class="db-metrics">
@@ -1286,12 +1429,13 @@ def _source_html(source):
           </div>
           <div class="db-metrics">
             {_metric("Provider mappings", _count(core_mapped))}
-            {_metric("Canonical analysis IDs", _count(core["canonical_analysis_ids"]))}
+            {_metric("Unique songs analyzed", _count(core["canonical_analysis_ids"]))}
             {_metric("Scores", _count(core["scored"]))}
             {_metric("MusiCNN embeddings", _count(core["musicnn_vectors"]))}
             {_metric("CLAP embeddings", _count(core["clap_vectors"]))}
             {chromaprint_metric}
           </div>
+          {shared_recordings_note}
           {chromaprint_meter}
         </section>
 
@@ -1300,18 +1444,21 @@ def _source_html(source):
             <div><span class="db-kicker">Optional playback enhancements</span><h3>4. Loudness &amp; SmoothFade</h3></div>
           </div>
           {_meter("Published waveform profiles", profiles.get("published"), profiles.get("eligible_tracks"))}
+          {edge_meter}
+          {loudness_meter}
           <div class="db-metrics">
-            {_metric("Published", _count(profiles.get("published")), "ready")}
-            {_metric("Ready", _count(profiles.get("ready")), "ready")}
-            {_metric("Due for analysis", _count(profiles.get("due")), "pending")}
-            {_metric("In progress", _count(profiles.get("pending")), "pending")}
-            {_metric("Deferred", _count(profiles.get("deferred")), "pending")}
-            {_metric("Cooling down", _count(profiles.get("cooling")), "pending")}
-            {_metric("Retries exhausted", _count(profiles.get("exhausted")), "danger")}
-            {_metric("Awaiting new media", _count(profiles.get("awaiting_revision")), "danger")}
+            {_metric("Published", _count(profiles.get("published")), _nonzero_tone(profiles.get("published"), "ready"))}
+            {_metric("Ready", _count(profiles.get("ready")), _nonzero_tone(profiles.get("ready"), "ready"))}
+            {_metric("Due for analysis", _count(profiles.get("due")), _nonzero_tone(profiles.get("due"), "pending"))}
+            {_metric("In progress", _count(profiles.get("pending")), _nonzero_tone(profiles.get("pending"), "pending"))}
+            {_metric("Deferred", _count(profiles.get("deferred")), _nonzero_tone(profiles.get("deferred"), "pending"))}
+            {_metric("Cooling down", _count(profiles.get("cooling")), _nonzero_tone(profiles.get("cooling"), "pending"))}
+            {_metric("Retries exhausted", _count(profiles.get("exhausted")), _nonzero_tone(profiles.get("exhausted"), "danger"))}
+            {_metric("Skipped (unmeasurable)", _count(profiles.get("awaiting_revision")))}
             {_metric("No media fingerprint", _count(profiles.get("deferred_no_media_revision")))}
-            {_metric("Not scheduled", _count(profiles.get("unscheduled")), "danger")}
+            {_metric("Not scheduled", _count(profiles.get("unscheduled")), _nonzero_tone(profiles.get("unscheduled"), "danger"))}
           </div>
+          {skipped_inline_note}
           {profile_note}
           <details>
             <summary>Waveform profile states and failure categories</summary>
@@ -1319,7 +1466,8 @@ def _source_html(source):
               background scheduler sees it. Due: picked on its next batch. Deferred:
               released back to the queue, waiting out its cooldown. Cooling down: a
               transient failure waiting for its retry time. Retries exhausted: the
-              attempt limit is used. Awaiting new media: a failure that is retried only
+              attempt limit is used. Skipped (unmeasurable): silent, unsupported or
+              unreadable audio that plays normally with safe defaults and is retried only
               when the media, analyzer or profile schema changes. No media fingerprint:
               waiting for the catalogue to fingerprint the file. Not scheduled: no retry
               path applies.</p>
@@ -1328,7 +1476,7 @@ def _source_html(source):
           <ul class="db-workflows">
             {_workflow_line("Prepare Lumae", preparation_workflow)}
             {_workflow_line("Profile backfill", workflow.get("backfill"))}
-            <li><span>Analysis runs</span><strong>{escape(run_text)}</strong></li>
+            <li><span>AudioMuse post-analysis hooks</span><strong>{escape(run_text)}</strong></li>
           </ul>
           <p class="db-muted">Waveform profiles improve normalization and transitions. Missing
             profiles never remove tracks from the catalogue or make them unplayable.</p>
