@@ -3318,6 +3318,7 @@ def health():
                     "feed_epoch": True,
                     "contract": COLLECTIONS_CONTRACT,
                     "source_scoped_items": True,
+                    "artist_items": True,
                 },
                 "catalog_mirror": catalog_capability(),
                 "credits": credits_service.capability(),

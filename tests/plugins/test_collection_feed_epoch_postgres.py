@@ -407,7 +407,8 @@ def test_snapshot_returns_the_principals_state_matching_the_feed(collections_api
     snapshot = _snapshot(api)
     assert set(snapshot) == {
         "schema_version", "scope", "epoch", "head_seq", "floor_seq",
-        "collections", "items", "collection_count", "item_count"}
+        "collections", "items", "collection_count", "item_count",
+        "artist_items", "artist_item_count"}
     assert (snapshot["schema_version"], snapshot["scope"]) == (1, "personal")
     assert (snapshot["epoch"], snapshot["head_seq"], snapshot["floor_seq"]) == (epoch, head, floor)
     assert [c["id"] for c in snapshot["collections"]] == ["a", "b"]

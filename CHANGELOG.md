@@ -7,6 +7,33 @@ file gives the human-readable story, oldest detail first collapsed to what
 still matters. Exact, code-verified wire behaviour for every version lives in
 [`docs/contracts/LUMAE_SYNC_CONTRACT.md`](docs/contracts/LUMAE_SYNC_CONTRACT.md).
 
+## Unreleased
+
+Artists in collections (Lumae CA.1; contract §5.10). Nothing changes until a
+version of Lumae that knows artist items syncs: an upgrade adds one empty table
+and one column, and phones need no update.
+
+- A collection can hold artists beside its albums and tracks. New routes
+  `PUT` and `DELETE /api/collections/<id>/artists/<item_id>` and
+  `POST /api/collections/<id>/artists/batch`, with the revision check, the
+  membership conflict and the receipts the item routes have. Health lists
+  `capabilities.collections.artist_items`.
+- Artist items are kept apart from items on purpose: they are never part of
+  `items` and no feed event names one, because Lumae before this change reads
+  any kind it does not know as a track. They are read from `artist_items` in
+  the collection detail and the snapshot. Each change raises the collection's
+  `revision` and its new `artist_revision` and appends one collection event.
+- A collection that never had an artist answers exactly as before
+  (`artist_count`, `artist_revision` and `artist_items` appear once it has had
+  one), and the item routes still refuse the kind `artist`.
+- Backups carry a collection's artists in `artists`. A backup that holds any is
+  written as version 2, which an older plugin refuses instead of restoring it
+  without them; a backup without artists is still version 1.
+- A provider ID change (Navidrome or Jellyfin) rewrites artist ids and cover
+  ids under the same locks as items, and merges an artist that is then in a
+  collection twice.
+- The Living Collections page in AudioMuse does not show or add artists yet.
+
 ## 1.11.0 (2026-11-13)
 
 The findings of the 2026-11-13 bug and performance review, and of a second

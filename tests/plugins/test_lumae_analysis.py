@@ -224,6 +224,7 @@ def test_health_endpoint_reports_schema_and_analyzer_versions(monkeypatch):
                 "feed_epoch": True,
                 "contract": 2,
                 "source_scoped_items": True,
+                "artist_items": True,
             },
             "catalog_mirror": mod.catalog_capability(),
             "credits": mod.credits_service.capability(),

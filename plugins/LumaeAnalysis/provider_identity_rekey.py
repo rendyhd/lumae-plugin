@@ -419,12 +419,13 @@ def _rekey_collections(cur, catalog_instance_id, mappings):
     """
     from .collection_manager import rekey_collection_items
 
-    by_type = {"track": {}, "album": {}}
+    by_type = {"track": {}, "album": {}, "artist": {}}
     for row in mappings:
         if row["entity_type"] in by_type:
             by_type[row["entity_type"]][row["old_id"]] = row["new_id"]
     return rekey_collection_items(
-        cur, catalog_instance_id, by_type["track"], by_type["album"], _exact_mapping(mappings)
+        cur, catalog_instance_id, by_type["track"], by_type["album"], _exact_mapping(mappings),
+        artists=by_type["artist"],
     )
 
 

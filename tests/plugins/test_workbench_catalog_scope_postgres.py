@@ -462,6 +462,9 @@ def test_upgrade_replaces_the_unscoped_membership_indexes(migrated_db, run_plugi
         assert [row[0] for row in cur.fetchall()] == [
             "lumae_collection_album_key_scoped_unique_idx",
             "lumae_collection_album_provider_scoped_unique_idx",
+            # Artist items have a table of their own (contract 5.10).
+            "lumae_collection_artist_id_unique_idx",
+            "lumae_collection_artist_key_unique_idx",
             "lumae_collection_track_scoped_unique_idx",
         ]
     migrated_db.rollback()

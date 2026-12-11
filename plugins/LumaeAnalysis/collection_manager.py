@@ -29,6 +29,13 @@ from .collection_ui import render_collection_workbench
 COLLECTIONS_SCHEMA_VERSION = 1
 COLLECTIONS_BACKUP_FORMAT = "lumae-living-collections"
 COLLECTIONS_BACKUP_VERSION = 1
+# Artist items (1.12.0, contract 5.10). A backup that holds any is written as
+# version 2, which a plugin before 1.12.0 refuses instead of restoring it
+# without its artists; a backup without artists stays version 1.
+COLLECTIONS_BACKUP_VERSION_ARTISTS = 2
+COLLECTIONS_BACKUP_VERSIONS = (COLLECTIONS_BACKUP_VERSION, COLLECTIONS_BACKUP_VERSION_ARTISTS)
+MAX_BACKUP_ARTISTS_PER_COLLECTION = 1_000
+MAX_ARTIST_FIELD_CHARS = 512
 MAX_BACKUP_COLLECTIONS = 2_000
 MAX_BACKUP_ITEMS_PER_COLLECTION = 50_000
 MAX_BACKUP_ITEMS = 100_000
@@ -114,6 +121,10 @@ def collections_table():
 
 def collection_items_table():
     return table("collection_items")
+
+
+def collection_artist_items_table():
+    return table("collection_artist_items")
 
 
 def collection_changes_table():
@@ -410,6 +421,49 @@ def migrate_collections(db):
         "lumae_collection_album_key_unique_idx",
     ):
         migrations.ensure_no_index(cur, collection_items_table(), name)
+    # Artist items (1.12.0, contract 5.10) live in a table of their own, and no
+    # feed event names one, so nothing a client older than the capability reads
+    # (items, the feed) can hold a kind it does not know. A client learns that
+    # a collection's artists changed from the collection's artist_revision.
+    cur.execute(
+        f"""
+        CREATE TABLE IF NOT EXISTS {collection_artist_items_table()} (
+            principal TEXT NOT NULL,
+            id TEXT NOT NULL,
+            collection_id TEXT NOT NULL,
+            artist_id TEXT,
+            artist_key TEXT NOT NULL,
+            name TEXT NOT NULL,
+            cover_item_id TEXT,
+            position INTEGER NOT NULL DEFAULT 0,
+            catalog_instance_id TEXT,
+            added_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+            updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+            PRIMARY KEY (principal, id),
+            FOREIGN KEY (principal, collection_id)
+                REFERENCES {collections_table()} (principal, id) ON DELETE CASCADE
+        )
+        """
+    )
+    migrations.ensure_columns(
+        cur, collections_table(), "artist_revision INTEGER NOT NULL DEFAULT 0")
+    migrations.ensure_index(
+        cur,
+        f"CREATE INDEX IF NOT EXISTS lumae_collection_artist_items_order_idx "
+        f"ON {collection_artist_items_table()} (principal, collection_id, position)",
+    )
+    # Membership once per collection and catalogue, as for items: by the
+    # provider's artist id, or by artist_key for an artist kept without one.
+    for name, key, predicate in (
+        ("lumae_collection_artist_id_unique_idx", "artist_id", "artist_id IS NOT NULL"),
+        ("lumae_collection_artist_key_unique_idx", "artist_key", "artist_id IS NULL"),
+    ):
+        migrations.ensure_index(
+            cur,
+            f"CREATE UNIQUE INDEX IF NOT EXISTS {name} ON {collection_artist_items_table()} "
+            f"(principal, collection_id, COALESCE(catalog_instance_id, ''), {key}) "
+            f"WHERE {predicate}",
+        )
     backfill_item_catalogs(cur)
     # Library search folds accents with unaccent when it can be installed;
     # without it, search still works, accent-sensitively (collection_library).
@@ -503,11 +557,32 @@ def _collection_select():
         SELECT c.id, c.name, c.description, c.revision,
                c.created_at, c.updated_at, c.deleted_at,
                COUNT(i.id) FILTER (WHERE i.kind = 'album')::INTEGER AS album_count,
-               COUNT(i.id) FILTER (WHERE i.kind = 'track')::INTEGER AS track_count
+               COUNT(i.id) FILTER (WHERE i.kind = 'track')::INTEGER AS track_count,
+               (SELECT COUNT(*)::INTEGER FROM {collection_artist_items_table()} a
+                 WHERE a.principal = c.principal AND a.collection_id = c.id) AS artist_count,
+               c.artist_revision
           FROM {collections_table()} c
           LEFT JOIN {collection_items_table()} i
             ON i.principal = c.principal AND i.collection_id = c.id
     """
+
+
+def _collection_object(row):
+    """A collection row as clients see it.
+
+    ``artist_count`` and ``artist_revision`` (1.12.0, contract 5.10) are part
+    of the object only once the collection has had an artist, so a collection
+    without artists is byte-for-byte what 1.11.0 answered. A client reads an
+    absent key as 0.
+    """
+    if row is not None and not row.get("artist_revision"):
+        row.pop("artist_revision", None)
+        row.pop("artist_count", None)
+    return row
+
+
+def _collection_objects(cur):
+    return [_collection_object(row) for row in _all_dicts(cur)]
 
 
 def _fetch_collection(cur, principal, collection_id, include_deleted=False):
@@ -520,7 +595,7 @@ def _fetch_collection(cur, principal, collection_id, include_deleted=False):
         """,
         (principal, collection_id),
     )
-    return _row_dict(cur, cur.fetchone())
+    return _collection_object(_row_dict(cur, cur.fetchone()))
 
 
 def _fetch_collections(cur, principal, collection_ids):
@@ -535,7 +610,7 @@ def _fetch_collections(cur, principal, collection_ids):
         """,
         (principal, list(collection_ids)),
     )
-    return {row["id"]: row for row in _all_dicts(cur)}
+    return {row["id"]: row for row in _collection_objects(cur)}
 
 
 def _fetch_items(cur, principal, collection_id):
@@ -547,6 +622,25 @@ def _fetch_items(cur, principal, collection_id):
           FROM {collection_items_table()}
          WHERE principal = %s AND collection_id = %s
          ORDER BY kind, position, added_at
+        """,
+        (principal, collection_id),
+    )
+    return _all_dicts(cur)
+
+
+_ARTIST_ITEM_COLUMNS = (
+    "id, collection_id, artist_id, artist_key, name, cover_item_id, position, "
+    "added_at, updated_at, catalog_instance_id"
+)
+
+
+def _fetch_artist_items(cur, principal, collection_id):
+    cur.execute(
+        f"""
+        SELECT {_ARTIST_ITEM_COLUMNS}
+          FROM {collection_artist_items_table()}
+         WHERE principal = %s AND collection_id = %s
+         ORDER BY position, added_at, id
         """,
         (principal, collection_id),
     )
@@ -566,9 +660,10 @@ def _backup_checksum(collections):
 def _backup_envelope(collections, scope_mode, exported_at=None):
     exported_at = exported_at or datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
     item_count = sum(len(collection.get("items") or []) for collection in collections)
+    has_artists = any(collection.get("artists") for collection in collections)
     return {
         "format": COLLECTIONS_BACKUP_FORMAT,
-        "version": COLLECTIONS_BACKUP_VERSION,
+        "version": COLLECTIONS_BACKUP_VERSION_ARTISTS if has_artists else COLLECTIONS_BACKUP_VERSION,
         "exported_at": exported_at,
         "scope": scope_mode,
         "collection_count": len(collections),
@@ -595,20 +690,23 @@ def _export_principal_collections(principal, collection_id=None):
             """,
             (principal,),
         )
-        rows = _all_dicts(cur)
+        rows = _collection_objects(cur)
 
     collections = []
     for row in rows:
-        collections.append(
-            {
-                "id": row["id"],
-                "name": row["name"],
-                "description": row.get("description"),
-                "created_at": row.get("created_at"),
-                "updated_at": row.get("updated_at"),
-                "items": _fetch_items(cur, principal, row["id"]),
-            }
-        )
+        collection = {
+            "id": row["id"],
+            "name": row["name"],
+            "description": row.get("description"),
+            "created_at": row.get("created_at"),
+            "updated_at": row.get("updated_at"),
+            "items": _fetch_items(cur, principal, row["id"]),
+        }
+        # Only a collection that has artists carries the key, so a backup
+        # without any is byte-for-byte what 1.11.0 wrote.
+        if row.get("artist_count"):
+            collection["artists"] = _fetch_artist_items(cur, principal, row["id"])
+        collections.append(collection)
     cur.close()
     return collections
 
@@ -635,7 +733,7 @@ def _normalize_backup_document(document):
         raise ValueError("Backup must be a JSON object.")
     if document.get("format") != COLLECTIONS_BACKUP_FORMAT:
         raise ValueError("This is not a Lumae Living Collections backup.")
-    if document.get("version") != COLLECTIONS_BACKUP_VERSION:
+    if document.get("version") not in COLLECTIONS_BACKUP_VERSIONS:
         raise ValueError("This collection backup version is not supported.")
     raw_collections = document.get("collections")
     if not isinstance(raw_collections, list):
@@ -696,18 +794,46 @@ def _normalize_backup_document(document):
             item["position"] = kind_positions[item["kind"]]
             kind_positions[item["kind"]] += 1
             items.append(item)
-        normalized.append({"name": name, "description": description, "items": items})
+        raw_artists = raw_collection.get("artists") or []
+        if not isinstance(raw_artists, list):
+            raise ValueError(f"Artists for {name} must be a list.")
+        if len(raw_artists) > MAX_BACKUP_ARTISTS_PER_COLLECTION:
+            raise ValueError(
+                f"{name} has more than {MAX_BACKUP_ARTISTS_PER_COLLECTION:,} artists."
+            )
+        total_items += len(raw_artists)
+        if total_items > MAX_BACKUP_ITEMS:
+            raise ValueError(f"A backup can contain at most {MAX_BACKUP_ITEMS:,} items.")
+        artists = []
+        artist_keys = set()
+        for raw_artist in raw_artists:
+            artist = _normalize_artist_item(raw_artist)
+            scope = artist["catalog_instance_id"]
+            membership_key = (
+                (scope, "artist-id", artist["artist_id"]) if artist["artist_id"]
+                else (scope, "artist-key", artist["artist_key"])
+            )
+            if membership_key in artist_keys:
+                raise ValueError(f"{name} contains the same artist more than once.")
+            artist_keys.add(membership_key)
+            artist["id"] = str(uuid.uuid4())
+            artist["position"] = len(artists)
+            artists.append(artist)
+        normalized.append(
+            {"name": name, "description": description, "items": items, "artists": artists})
     return normalized
 
 
 def _plan_restore(collections, restore_id, chunk_rows):
     """Split a normalised backup into restore chunks of at most ``chunk_rows`` rows.
 
-    A row is one collection creation or one item. Ids derive from
+    A row is one collection creation with its artists, or one item (a
+    collection's artists, at most ``MAX_BACKUP_ARTISTS_PER_COLLECTION``, are
+    written with its creation and are never split). Ids derive from
     ``restore_id``, so a resumed restore plans exactly the same chunks, ids and
     positions. Each chunk is a list of segments ``{id, name, description,
-    create, items}``: ``create`` is true for the segment that inserts the
-    collection, and the later segments of a split collection append to it.
+    create, items, artists}``: ``create`` is true for the segment that inserts
+    the collection, and the later segments of a split collection append to it.
     """
     namespace = uuid.UUID(str(restore_id))
     chunks = []
@@ -719,20 +845,25 @@ def _plan_restore(collections, restore_id, chunk_rows):
             {**item, "id": str(uuid.uuid5(namespace, f"item:{index}:{offset}"))}
             for offset, item in enumerate(source["items"])
         ]
+        artists = [
+            {**artist, "id": str(uuid.uuid5(namespace, f"artist:{index}:{offset}"))}
+            for offset, artist in enumerate(source.get("artists") or [])
+        ]
         create = True
         taken = 0
         while True:
-            needed = 1 if create else 0
+            needed = 1 + len(artists) if create else 0
             if current and used + needed > chunk_rows:
                 chunks.append(current)
                 current, used = [], 0
-            segment_items = items[taken:taken + chunk_rows - used - needed]
+            segment_items = items[taken:taken + max(chunk_rows - used - needed, 0)]
             current.append({
                 "id": collection_id,
                 "name": source["name"],
                 "description": source["description"],
                 "create": create,
                 "items": segment_items,
+                "artists": artists if create else [],
             })
             used += needed + len(segment_items)
             taken += len(segment_items)
@@ -793,11 +924,15 @@ def _restore_principal_collections(cur, principal, collections):
                 continue
         for item in source["items"]:
             _upsert_item(cur, principal, collection_id, item, catalogs=catalogs)
-        if source["items"]:
+        artists = source.get("artists") or []
+        for artist in artists:
+            _upsert_artist_item(cur, principal, collection_id, artist, catalogs=catalogs)
+        if source["items"] or artists:
             cur.execute(
-                f"UPDATE {collections_table()} SET revision = revision + 1, updated_at = now() "
+                f"UPDATE {collections_table()} SET revision = revision + 1, updated_at = now(), "
+                "artist_revision = artist_revision + %s "
                 "WHERE principal = %s AND id = %s",
-                (principal, collection_id),
+                (1 if artists else 0, principal, collection_id),
             )
         collection = _fetch_collection(cur, principal, collection_id)
         if create:
@@ -1036,8 +1171,50 @@ def _plan_item_rekey(rows, tracks, albums, covers):
     return rewrites, duplicates, collisions
 
 
-def rekey_collection_items(cur, catalog_instance_id, tracks, albums, covers):
+def _plan_artist_rekey(rows, artists, covers):
+    """``_plan_item_rekey`` for one principal's artist items (1.12.0).
+
+    Membership is the provider's artist id; an artist kept by ``artist_key``
+    alone has none to rekey, and only its cover id can change.
+    """
+    groups = {}
+    for row in rows:
+        moved = row["artist_id"] is not None and row["artist_id"] in artists
+        target = artists.get(row["artist_id"], row["artist_id"])
+        scope = row.get("catalog_instance_id") or ""
+        key = (row["collection_id"], "artist", target, scope) if target else (
+            row["collection_id"], "item", row["id"], scope)
+        groups.setdefault(key, []).append((moved, target, row))
+    rewrites, duplicates, collisions = [], [], []
+    for key in sorted(groups):
+        group = groups[key]
+        movers = [row for moved, _, row in group if moved]
+        holders = [entry for entry in group if not entry[0]]
+        if len(group) > 1 and movers:
+            if len(holders) != 1:
+                collisions.append({
+                    "collection_id": key[0], "kind": "artist", "provider_id": key[2],
+                    "item_ids": sorted(row["id"] for _, _, row in group),
+                })
+                continue
+            duplicates.extend(movers)
+            group = holders
+        for _, target, row in group:
+            rewritten = {**row, "artist_id": target,
+                         "cover_item_id": covers.get(row["cover_item_id"], row["cover_item_id"])}
+            if rewritten != row:
+                rewrites.append(rewritten)
+    return rewrites, duplicates, collisions
+
+
+def rekey_collection_items(cur, catalog_instance_id, tracks, albums, covers, artists=None):
     """Rekey collection items through the collections protocol (P3-4c).
+
+    ``artists`` (1.12.0) maps old provider artist ids to new ones for artist
+    items, which are rekeyed under the same parent locks. A collection whose
+    artist items changed gets one collection upsert event, carrying its new
+    ``artist_revision``, after its item events; artist items have no events
+    of their own (contract 5.10).
 
     ``tracks``, ``albums`` and ``covers`` map old provider ids to new ones for
     track membership, album membership and ``cover_item_id``. Only items of
@@ -1059,11 +1236,14 @@ def rekey_collection_items(cur, catalog_instance_id, tracks, albums, covers):
     tuples that the caller records just before its commit, so the feed head
     is held only for the event insert.
     """
-    if not (tracks or albums or covers):
+    artists = artists or {}
+    if not (tracks or albums or covers or artists):
         return [], []
     old_tracks, old_albums, old_covers = sorted(tracks), sorted(albums), sorted(covers)
+    old_artists = sorted(artists)
     # K10: the rekeyed catalogue's items and unscoped (NULL) ones only.
     scoped = "(i.catalog_instance_id = %s OR i.catalog_instance_id IS NULL)"
+    artist_scoped = "(a.catalog_instance_id = %s OR a.catalog_instance_id IS NULL)"
     # One statement finds and locks the parents, in the shared order.
     cur.execute(
         f"""
@@ -1076,9 +1256,15 @@ def rekey_collection_items(cur, catalog_instance_id, tracks, albums, covers):
                   AND ((i.kind = 'track' AND i.track_id = ANY(%s))
                        OR (i.kind = 'album' AND i.provider_album_id = ANY(%s))
                        OR i.cover_item_id = ANY(%s)))
+            OR EXISTS (
+               SELECT 1 FROM {collection_artist_items_table()} a
+                WHERE a.principal = c.principal AND a.collection_id = c.id
+                  AND {artist_scoped}
+                  AND (a.artist_id = ANY(%s) OR a.cover_item_id = ANY(%s)))
          {_MULTI_COLLECTION_LOCK_ORDER}
         """,
-        (catalog_instance_id, old_tracks, old_albums, old_covers),
+        (catalog_instance_id, old_tracks, old_albums, old_covers,
+         catalog_instance_id, old_artists, old_covers),
     )
     deleted = {(row[0], row[1]): row[2] for row in cur.fetchall()}
     if not deleted:
@@ -1107,16 +1293,66 @@ def rekey_collection_items(cur, catalog_instance_id, tracks, albums, covers):
     by_principal = {}
     for row in _all_dicts(cur):
         by_principal.setdefault(row["principal"], []).append(row)
+    cur.execute(
+        f"""
+        SELECT a.principal, a.collection_id, a.id, a.artist_id, a.cover_item_id,
+               a.catalog_instance_id
+          FROM {collection_artist_items_table()} a
+          JOIN unnest(%s::text[], %s::text[]) AS parent(principal, id)
+            ON a.principal = parent.principal AND a.collection_id = parent.id
+         WHERE {artist_scoped}
+           AND (a.artist_id = ANY(%s) OR a.cover_item_id = ANY(%s))
+        """,
+        (
+            principals, collection_ids, catalog_instance_id,
+            old_artists + sorted(set(artists.values())), old_covers,
+        ),
+    )
+    artists_by_principal = {}
+    for row in _all_dicts(cur):
+        artists_by_principal.setdefault(row["principal"], []).append(row)
     rewrites, duplicates, deferred = [], [], []
-    for principal in sorted(by_principal):
+    artist_rewrites, artist_duplicates = [], []
+    for principal in sorted(set(by_principal) | set(artists_by_principal)):
         planned, merged, collisions = _plan_item_rekey(
-            by_principal[principal], tracks, albums, covers)
+            by_principal.get(principal, []), tracks, albums, covers)
+        artist_planned, artist_merged, artist_collisions = _plan_artist_rekey(
+            artists_by_principal.get(principal, []), artists, covers)
+        collisions = collisions + artist_collisions
         if collisions:
             deferred.append({"principal": principal, "reason": "unresolved_membership_collision",
                              "collisions": collisions})
             continue
         rewrites.extend(planned)
         duplicates.extend(merged)
+        artist_rewrites.extend(artist_planned)
+        artist_duplicates.extend(artist_merged)
+    if artist_duplicates:
+        cur.execute(
+            f"""
+            DELETE FROM {collection_artist_items_table()} target
+             USING unnest(%s::text[], %s::text[]) AS gone(principal, id)
+             WHERE target.principal = gone.principal AND target.id = gone.id
+            """,
+            ([row["principal"] for row in artist_duplicates],
+             [row["id"] for row in artist_duplicates]),
+        )
+    if artist_rewrites:
+        cur.execute(
+            f"""
+            UPDATE {collection_artist_items_table()} target
+               SET artist_id = changed.artist_id,
+                   cover_item_id = changed.cover_item_id,
+                   updated_at = now()
+              FROM unnest(%s::text[], %s::text[], %s::text[], %s::text[])
+                   AS changed(principal, id, artist_id, cover_item_id)
+             WHERE target.principal = changed.principal AND target.id = changed.id
+            """,
+            tuple(
+                [row[name] for row in artist_rewrites]
+                for name in ("principal", "id", "artist_id", "cover_item_id")
+            ),
+        )
     if duplicates:
         cur.execute(
             f"""
@@ -1143,21 +1379,30 @@ def rekey_collection_items(cur, catalog_instance_id, tracks, albums, covers):
                 for name in ("principal", "id", "track_id", "provider_album_id", "cover_item_id")
             ),
         )
-    touched = sorted({
+    item_touched = {
         (row["principal"], row["collection_id"]) for row in duplicates + rewrites
         if not deleted.get((row["principal"], row["collection_id"]), True)
-    })
+    }
+    artist_touched = {
+        (row["principal"], row["collection_id"]) for row in artist_duplicates + artist_rewrites
+        if not deleted.get((row["principal"], row["collection_id"]), True)
+    }
+    touched = sorted(item_touched | artist_touched)
     if not touched:
         return [], deferred
     cur.execute(
         f"""
         UPDATE {collections_table()} target
-           SET revision = revision + 1, updated_at = now()
-          FROM unnest(%s::text[], %s::text[]) AS bumped(principal, id)
+           SET revision = revision + 1, updated_at = now(),
+               artist_revision = artist_revision + bumped.artists
+          FROM unnest(%s::text[], %s::text[], %s::int[]) AS bumped(principal, id, artists)
          WHERE target.principal = bumped.principal AND target.id = bumped.id
         RETURNING target.principal, target.id, target.revision, target.updated_at
         """,
-        tuple(list(column) for column in zip(*touched)),
+        (
+            [parent[0] for parent in touched], [parent[1] for parent in touched],
+            [1 if parent in artist_touched else 0 for parent in touched],
+        ),
     )
     revisions = {
         (row[0], row[1]): {"collection_revision": row[2],
@@ -1170,14 +1415,24 @@ def rekey_collection_items(cur, catalog_instance_id, tracks, albums, covers):
     for operation, rows in (("delete", duplicates), ("upsert", rewrites)):
         for row in sorted(rows, key=lambda row: row["id"]):
             staged.setdefault((row["principal"], row["collection_id"]), []).append((operation, row))
+    changed_artists = {}
+    for principal, collection_id in sorted(artist_touched):
+        changed_artists.setdefault(principal, []).append(collection_id)
+    collections = {
+        (principal, collection_id): collection
+        for principal, collection_ids in changed_artists.items()
+        for collection_id, collection in _fetch_collections(cur, principal, collection_ids).items()
+    }
     changes = []
     for parent in touched:
-        for operation, row in staged[parent]:
+        for operation, row in staged.get(parent, ()):
             payload = (
                 {"id": row["id"], "collection_id": parent[1]} if operation == "delete"
                 else {name: row[name] for name in _ITEM_EVENT_FIELDS}
             )
             changes.append((*parent, "item", row["id"], operation, {**payload, **revisions[parent]}))
+        if parent in collections:
+            changes.append((*parent, "collection", parent[1], "upsert", collections[parent]))
     return changes, deferred
 
 
@@ -1274,7 +1529,7 @@ def _read_snapshot(cur, principal):
         """,
         (principal,),
     )
-    collections = _all_dicts(cur)
+    collections = _collection_objects(cur)
     cur.execute(
         f"""
         SELECT i.id, i.collection_id, i.kind, i.track_id, i.provider_album_id,
@@ -1289,12 +1544,27 @@ def _read_snapshot(cur, principal):
         (principal,),
     )
     items = _all_dicts(cur)
+    cur.execute(
+        f"""
+        SELECT {", ".join("a." + column for column in _ARTIST_ITEM_COLUMNS.split(", "))}
+          FROM {collection_artist_items_table()} a
+          JOIN {collections_table()} c
+            ON c.principal = a.principal AND c.id = a.collection_id
+         WHERE a.principal = %s AND c.deleted_at IS NULL
+         ORDER BY a.collection_id, a.position, a.added_at, a.id
+        """,
+        (principal,),
+    )
+    artist_items = _all_dicts(cur)
     return {
         **state,
         "collections": collections,
         "items": items,
+        # 1.12.0 (contract 5.10): never part of ``items`` or ``item_count``.
+        "artist_items": artist_items,
         "collection_count": len(collections),
         "item_count": len(items),
+        "artist_item_count": len(artist_items),
     }
 
 
@@ -1639,6 +1909,42 @@ def _normalize_item(raw):
     }
 
 
+def _artist_text(raw, name, required=False):
+    value = raw.get(name)
+    if value is not None and not isinstance(value, str):
+        raise ValueError(f"{name} must be a string.")
+    value = (value or "").strip() or None
+    if value is None and required:
+        raise ValueError(f"Artist items require {name}.")
+    if value is not None and len(value) > MAX_ARTIST_FIELD_CHARS:
+        raise ValueError(f"{name} is too long.")
+    return value
+
+
+def _normalize_artist_item(raw):
+    """One artist item as sent (contract 5.10).
+
+    ``artist_key`` is the client's own key for the artist (Lumae sends the
+    name it browses by, folded to lower case); the plugin stores and compares
+    it as sent. ``artist_id`` is the provider's artist id when the client has
+    one.
+    """
+    if not isinstance(raw, dict):
+        raise ValueError("Every artist item must be an object.")
+    catalog_instance_id = _artist_text(raw, "catalog_instance_id")
+    if catalog_instance_id and len(catalog_instance_id) > 256:
+        raise ValueError("catalog_instance_id is too long.")
+    return {
+        "id": str(raw.get("id") or uuid.uuid4()),
+        "artist_id": _artist_text(raw, "artist_id"),
+        "artist_key": _artist_text(raw, "artist_key", required=True),
+        "name": _artist_text(raw, "name", required=True),
+        "cover_item_id": _artist_text(raw, "cover_item_id"),
+        "position": _item_position(raw.get("position")),
+        "catalog_instance_id": catalog_instance_id,
+    }
+
+
 class ForeignItemConflict(Exception):
     pass
 
@@ -1753,6 +2059,83 @@ def _upsert_item(cur, principal, collection_id, item, remap=True, catalogs=None)
     return None
 
 
+def _upsert_artist_item(cur, principal, collection_id, item, remap=True, catalogs=None):
+    """``_upsert_item`` for an artist item: same catalogue rule, same answers.
+
+    Membership is the provider's artist id, or ``artist_key`` for an artist
+    sent without one.
+    """
+    artists = collection_artist_items_table()
+    if item.get("catalog_instance_id") is None:
+        cur.execute(
+            f"SELECT catalog_instance_id FROM {artists} WHERE principal = %s AND id = %s",
+            (principal, item["id"]),
+        )
+        stored = (cur.fetchone() or (None,))[0]
+        if stored is None:
+            stored = _sole_catalog(cur, catalogs)
+        item["catalog_instance_id"] = stored
+    scope = "AND COALESCE(catalog_instance_id, '') = COALESCE(%s, '')"
+    if item["artist_id"]:
+        cur.execute(
+            f"SELECT id FROM {artists} "
+            f"WHERE principal = %s AND collection_id = %s {scope} AND artist_id = %s",
+            (principal, collection_id, item["catalog_instance_id"], item["artist_id"]),
+        )
+    else:
+        cur.execute(
+            f"SELECT id FROM {artists} "
+            f"WHERE principal = %s AND collection_id = %s {scope} "
+            "AND artist_id IS NULL AND artist_key = %s",
+            (principal, collection_id, item["catalog_instance_id"], item["artist_key"]),
+        )
+    existing = cur.fetchone()
+    if existing and existing[0] != item["id"]:
+        if not remap:
+            return existing[0]
+        item["id"] = existing[0]
+    cur.execute(
+        f"""
+        INSERT INTO {artists} AS target
+            (principal, id, collection_id, artist_id, artist_key, name, cover_item_id,
+             position, catalog_instance_id)
+        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+        ON CONFLICT (principal, id) DO UPDATE SET
+            artist_id = EXCLUDED.artist_id,
+            artist_key = EXCLUDED.artist_key,
+            name = EXCLUDED.name,
+            cover_item_id = EXCLUDED.cover_item_id,
+            position = EXCLUDED.position,
+            catalog_instance_id = EXCLUDED.catalog_instance_id,
+            updated_at = now()
+        WHERE target.collection_id = EXCLUDED.collection_id
+        RETURNING id
+        """,
+        (
+            principal, item["id"], collection_id, item["artist_id"], item["artist_key"],
+            item["name"], item["cover_item_id"], item["position"],
+            item["catalog_instance_id"],
+        ),
+    )
+    if cur.fetchone() is None:
+        raise ForeignItemConflict()
+    return None
+
+
+def _bump_artist_revision(cur, principal, collection_id):
+    """Bump a locked collection's revision and artist_revision; its new state."""
+    cur.execute(
+        f"""
+        UPDATE {collections_table()}
+           SET revision = revision + 1, artist_revision = artist_revision + 1,
+               updated_at = now()
+         WHERE principal = %s AND id = %s
+        """,
+        (principal, collection_id),
+    )
+    return _fetch_collection(cur, principal, collection_id)
+
+
 def register_collection_routes(bp):
     register_collection_library_routes(bp, require_collections_enabled)
 
@@ -1770,7 +2153,7 @@ def register_collection_routes(bp):
             """,
             (current_principal(),),
         )
-        rows = _all_dicts(cur)
+        rows = _collection_objects(cur)
         cur.close()
         return jsonify(
             {
@@ -1859,8 +2242,12 @@ def register_collection_routes(bp):
             cur.close()
             return jsonify({"error": "collection_not_found"}), 404
         items = _fetch_items(cur, principal, collection_id)
+        body = {"collection": collection, "items": items}
+        # As artist_revision: absent until the collection has had an artist.
+        if "artist_revision" in collection:
+            body["artist_items"] = _fetch_artist_items(cur, principal, collection_id)
         cur.close()
-        return jsonify({"collection": collection, "items": items})
+        return jsonify(body)
 
     @bp.get("/api/collections/<collection_id>/export")
     @require_collections_enabled
@@ -2120,6 +2507,95 @@ def register_collection_routes(bp):
                 "deleted_count": len(removed_ids),
                 "collection": updated,
             }, 200
+
+        return _mutation_response(mutate, collection_id)
+
+    # Artist items (1.12.0, contract 5.10). They are written and deleted here,
+    # never through the item routes, and read from ``artist_items`` in the
+    # detail and the snapshot. Each change bumps the collection's revision and
+    # artist_revision and appends one collection upsert event: a client that
+    # knows artist items reads the detail again when artist_revision moved,
+    # and any other client only sees a collection whose revision advanced.
+    @bp.put("/api/collections/<collection_id>/artists/<item_id>")
+    @require_collections_enabled
+    def collection_artist_upsert(collection_id, item_id):
+        if (bad := _body_error()) is not None:
+            return bad
+        body = dict(request.get_json(silent=True) or {})
+        body["id"] = item_id
+        return _write_artists(collection_id, [body])
+
+    @bp.post("/api/collections/<collection_id>/artists/batch")
+    @require_collections_enabled
+    def collection_artists_batch(collection_id):
+        if (bad := _body_error()) is not None:
+            return bad
+        body = request.get_json(silent=True) or {}
+        items = body.get("items") or []
+        if not isinstance(items, list) or not items or len(items) > 500:
+            return jsonify({"error": "items must be a list of 1 to 500 entries"}), 400
+        return _write_artists(collection_id, items)
+
+    def _write_artists(collection_id, raw_items):
+        body = request.get_json(silent=True) or {}
+
+        def mutate(cur, principal):
+            try:
+                items = [_normalize_artist_item(item) for item in raw_items]
+            except (TypeError, ValueError) as exc:
+                return _error(str(exc), 400)
+            current = _lock_collection(cur, principal, collection_id)
+            if not current:
+                return _error("collection_not_found", 404)
+            expected = _expected_revision(body)
+            if expected is not None and expected != current["revision"]:
+                return _error("revision_conflict", 409, current=current)
+            remap = not contract_v2()
+            conflicts = []
+            catalogs = {}
+            for item in items:
+                existing_id = _upsert_artist_item(cur, principal, collection_id, item,
+                                                  remap=remap, catalogs=catalogs)
+                if existing_id is not None:
+                    conflicts.append({"item_id": item["id"], "existing_item_id": existing_id})
+            if conflicts:
+                return _error("membership_conflict", 409, **conflicts[0],
+                              conflicts=conflicts, current=current)
+            updated = _bump_artist_revision(cur, principal, collection_id)
+            _record_change(
+                cur, principal, collection_id, "collection", collection_id, "upsert", updated
+            )
+            return {"collection": updated, "artist_items": items}, 200
+
+        return _mutation_response(mutate, collection_id)
+
+    @bp.delete("/api/collections/<collection_id>/artists/<item_id>")
+    @require_collections_enabled
+    def collection_artist_delete(collection_id, item_id):
+        if (bad := _body_error()) is not None:
+            return bad
+        body = request.get_json(silent=True) or {}
+
+        def mutate(cur, principal):
+            current = _lock_collection(cur, principal, collection_id)
+            if not current:
+                return _error("collection_not_found", 404)
+            expected = _expected_revision(body)
+            if expected is not None and expected != current["revision"]:
+                return _error("revision_conflict", 409, current=current)
+            cur.execute(
+                f"DELETE FROM {collection_artist_items_table()} "
+                "WHERE principal = %s AND collection_id = %s AND id = %s RETURNING id",
+                (principal, collection_id, item_id),
+            )
+            removed = cur.fetchone() is not None
+            updated = current
+            if removed:
+                updated = _bump_artist_revision(cur, principal, collection_id)
+                _record_change(
+                    cur, principal, collection_id, "collection", collection_id, "upsert", updated
+                )
+            return {"deleted": removed, "collection": updated}, 200
 
         return _mutation_response(mutate, collection_id)
 
