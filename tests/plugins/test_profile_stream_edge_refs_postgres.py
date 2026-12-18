@@ -438,7 +438,7 @@ def test_health_advertises_profile_stream_edge_refs(source_db, monkeypatch):
     mod = load_plugin()
     monkeypatch.setattr(mod, "integrity_status", lambda *_args, **_kwargs: None)
     body = _app().get("/api/health").get_json()
-    assert body["capabilities"]["profile_stream"] == {"edge_refs": True}
+    assert body["capabilities"]["profile_stream"] == {"edge_refs": True, "omit_edges": True}
 
 
 def test_waveform_only_republish_is_a_reference_only_with_the_opt_in(source_db):

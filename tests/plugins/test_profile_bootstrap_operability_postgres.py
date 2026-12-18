@@ -575,7 +575,7 @@ def test_retry_adopts_a_finished_capture_without_capturing_again(db, monkeypatch
 
 
 @pytest.mark.parametrize("changed", [
-    {"page_size": 7}, {"expiry_mode": "sliding"}, {"edge_refs": True}])
+    {"page_size": 7}, {"expiry_mode": "sliding"}, {"edge_refs": True}, {"include_edges": False}])
 def test_retry_with_other_options_replaces_instead_of_adopting(db, monkeypatch, changed):
     request_id = str(uuid.uuid4())
     captures = _capture_spy(monkeypatch)

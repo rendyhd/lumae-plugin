@@ -223,13 +223,15 @@ def _require_request(body, *, creating=False):
 
 
 def _create_options(body):
-    """(page_size, expiry_mode, client_request_id, edge_refs, edge_schema) of a create body.
+    """(page_size, expiry_mode, client_request_id, edge_refs, edge_schema, include_edges) of a create body.
 
     ``expiry_mode`` (K3) is ``"absolute"`` (the default) or ``"sliding"``.
     ``client_request_id`` (K5) is an optional UUID, stored in canonical form.
     ``edge_refs`` (K6) is an optional boolean, false by default.
     ``edge_schema`` (SF.3) is an optional integer, 2 (the default) or 3; any
     other value is 400 ``invalid_edge_schema``.
+    ``include_edges`` is an optional boolean, true by default; ``false`` omits
+    edge profiles and edge references from capture, pages and catch-up.
     """
     size = _require_request(body, creating=True)
     mode = body.get("expiry_mode")
@@ -255,7 +257,12 @@ def _create_options(body):
         edge_schema = 2
     if type(edge_schema) is not int or edge_schema not in (2, 3):
         raise BootstrapError("invalid_edge_schema", 400)
-    return size, mode, request_id, edge_refs, edge_schema
+    include_edges = body.get("include_edges")
+    if include_edges is None:
+        include_edges = True
+    if type(include_edges) is not bool:
+        invalid()
+    return size, mode, request_id, edge_refs, edge_schema, include_edges
 
 
 def _rollback_quietly(db):
@@ -333,7 +340,7 @@ _availability_cache = None
 # Every relation and P1-6 column v2 needs: health reports v2 available only
 # once the 1.3.0 migration has run.
 _REQUIRED_SESSION_COLUMNS = ("state", "expiry_mode", "client_request_id", "pages_served",
-                             "edge_refs", "edge_schema")
+                             "edge_refs", "edge_schema", "include_edges")
 
 
 def availability():
@@ -406,7 +413,7 @@ def _session(cur, body, *, lock=False):
                    catalog_instance_id, core_server_id, catalog_epoch,
                    profile_epoch, page_size, snapshot_seq, head_seq,
                    snapshot_count, expires_at, schema_version, state,
-                   expiry_mode, edge_refs, edge_schema
+                   expiry_mode, edge_refs, edge_schema, include_edges
               FROM {_table('profile_bootstrap_sessions')}
              WHERE token_hash=%s""" + (" FOR UPDATE" if lock else ""),
         (token_hash,))
@@ -674,7 +681,7 @@ def _ascii_escape_extra(text):
             "ELSE 0 END")
 
 
-def _snapshot_batch(cur, source, session_id, ordinal, after):
+def _snapshot_batch(cur, source, session_id, ordinal, after, include_edges=True):
     """Capture the next SNAPSHOT_BATCH_ROWS profiles after ``after`` (None:
     from the start) as ordinals ``ordinal`` onwards, in statements of the
     capture's snapshot: measure the batch, copy exactly its rows with a plain
@@ -709,60 +716,91 @@ def _snapshot_batch(cur, source, session_id, ordinal, after):
     if not rows or unrepresentable:
         return rows, json_bytes, last, unrepresentable
     params["last"] = last
-    # The edge each row embeds is the one edge_join() picks: for the row's
-    # (track_id, media_signature), the newest updated_at, then the lowest
-    # profile_digest. It is picked set-based over the batch's track range, a
-    # hash or merge join (see _capture_snapshot) instead of a lookup per row,
-    # and only its key columns are read, so the TOASTed edge payload is never
-    # detoasted or copied; snapshot_page resolves the reference (K2). The
-    # ordinals count every row of the batch, the plain ones are copied here.
-    cur.execute(
-        f"""INSERT INTO {_table('profile_bootstrap_snapshot')}
-                   (session_id, ordinal, payload, edge_ref)
-            SELECT %(session_id)s, %(ordinal)s + b.i, ({_SNAPSHOT_DOC})::jsonb,
-                   CASE WHEN b.revision IS NOT NULL AND edge.media_revision=b.revision
-                             AND edge.profile_digest <> ''
-                        THEN jsonb_build_object('profile_digest', edge.profile_digest) END
-              FROM (SELECT {_SNAPSHOT_VALUES},
-                           CASE WHEN p.media_signature <> ''
-                                THEN 'sha256:' || encode(sha256(convert_to(
-                                    p.media_signature, 'UTF8')), 'hex')
-                           END AS revision,
-                           row_number() OVER (ORDER BY p.track_id) - 1 AS i
-                      FROM {_table('published_source_profiles')} p
-                     WHERE p.catalog_instance_id=%(source)s{keyset}
-                       AND p.track_id <= %(last)s) b
-              LEFT JOIN (
-                SELECT DISTINCT ON (e.track_id, e.media_signature)
-                       e.track_id, e.media_signature, e.media_revision, e.profile_digest
-                  FROM {_table('edge_profiles')} e
-                 WHERE e.catalog_instance_id=%(source)s{edge_keyset}
-                   AND e.track_id <= %(last)s
-                 ORDER BY e.track_id, e.media_signature, e.updated_at DESC, e.profile_digest
-              ) edge ON edge.track_id=b.track_id AND edge.media_signature=b.media_signature
-             WHERE b.plain""",
-        params)
+    if not include_edges:
+        cur.execute(
+            f"""INSERT INTO {_table('profile_bootstrap_snapshot')}
+                       (session_id, ordinal, payload, edge_ref)
+                SELECT %(session_id)s, %(ordinal)s + b.i, ({_SNAPSHOT_DOC})::jsonb, NULL::jsonb
+                  FROM (SELECT {_SNAPSHOT_VALUES},
+                               CASE WHEN p.media_signature <> ''
+                                    THEN 'sha256:' || encode(sha256(convert_to(
+                                        p.media_signature, 'UTF8')), 'hex')
+                               END AS revision,
+                               row_number() OVER (ORDER BY p.track_id) - 1 AS i
+                          FROM {_table('published_source_profiles')} p
+                         WHERE p.catalog_instance_id=%(source)s{keyset}
+                           AND p.track_id <= %(last)s) b
+                 WHERE b.plain""",
+            params)
+    else:
+        # The edge each row embeds is the one edge_join() picks: for the row's
+        # (track_id, media_signature), the newest updated_at, then the lowest
+        # profile_digest. It is picked set-based over the batch's track range, a
+        # hash or merge join (see _capture_snapshot) instead of a lookup per row,
+        # and only its key columns are read, so the TOASTed edge payload is never
+        # detoasted or copied; snapshot_page resolves the reference (K2). The
+        # ordinals count every row of the batch, the plain ones are copied here.
+        cur.execute(
+            f"""INSERT INTO {_table('profile_bootstrap_snapshot')}
+                       (session_id, ordinal, payload, edge_ref)
+                SELECT %(session_id)s, %(ordinal)s + b.i, ({_SNAPSHOT_DOC})::jsonb,
+                       CASE WHEN b.revision IS NOT NULL AND edge.media_revision=b.revision
+                                 AND edge.profile_digest <> ''
+                            THEN jsonb_build_object('profile_digest', edge.profile_digest) END
+                  FROM (SELECT {_SNAPSHOT_VALUES},
+                               CASE WHEN p.media_signature <> ''
+                                    THEN 'sha256:' || encode(sha256(convert_to(
+                                        p.media_signature, 'UTF8')), 'hex')
+                               END AS revision,
+                               row_number() OVER (ORDER BY p.track_id) - 1 AS i
+                          FROM {_table('published_source_profiles')} p
+                         WHERE p.catalog_instance_id=%(source)s{keyset}
+                           AND p.track_id <= %(last)s) b
+                  LEFT JOIN (
+                    SELECT DISTINCT ON (e.track_id, e.media_signature)
+                           e.track_id, e.media_signature, e.media_revision, e.profile_digest
+                      FROM {_table('edge_profiles')} e
+                     WHERE e.catalog_instance_id=%(source)s{edge_keyset}
+                       AND e.track_id <= %(last)s
+                     ORDER BY e.track_id, e.media_signature, e.updated_at DESC, e.profile_digest
+                  ) edge ON edge.track_id=b.track_id AND edge.media_signature=b.media_signature
+                 WHERE b.plain""",
+            params)
     if cur.rowcount != rows - len(others or ()):
         raise RuntimeError("snapshot batch changed within its snapshot")
     if others:
-        json_bytes += _snapshot_fallback(cur, source, session_id, ordinal, positions, others)
+        json_bytes += (
+            _snapshot_fallback(cur, source, session_id, ordinal, positions, others)
+            if include_edges
+            else _snapshot_fallback(cur, source, session_id, ordinal, positions, others, False)
+        )
     return rows, json_bytes, last, unrepresentable
 
 
-def _snapshot_fallback(cur, source, session_id, ordinal, positions, track_ids):
+def _snapshot_fallback(cur, source, session_id, ordinal, positions, track_ids,
+                       include_edges=True):
     """Serialize the batch's rows whose ref_lufs is not plain as the capture
     did before P2-4: serialize_profile, json.dumps and the same edge
     reference, from the rows psycopg2 reads in the capture's snapshot. Inserts
     them at their ordinals and returns their JSON bytes. Analyzed loudness is
     plain in practice, so this rarely runs (see _PLAIN_LUFS)."""
-    cur.execute(
-        f"""SELECT p.track_id, p.sample_rate, p.duration_ms, p.ref_lufs,
-                   p.start_ramp, p.end_ramp, p.analyzer_ver, p.analyzed_at,
-                   p.media_signature, edge.media_revision, edge.profile_digest
-              FROM {_table('published_source_profiles')} p
-              {edge_join(columns='e.media_revision, e.profile_digest')}
-             WHERE p.catalog_instance_id=%s AND p.track_id=ANY(%s)
-             ORDER BY p.track_id""", (source, list(track_ids)))
+    if include_edges:
+        cur.execute(
+            f"""SELECT p.track_id, p.sample_rate, p.duration_ms, p.ref_lufs,
+                       p.start_ramp, p.end_ramp, p.analyzer_ver, p.analyzed_at,
+                       p.media_signature, edge.media_revision, edge.profile_digest
+                  FROM {_table('published_source_profiles')} p
+                  {edge_join(columns='e.media_revision, e.profile_digest')}
+                 WHERE p.catalog_instance_id=%s AND p.track_id=ANY(%s)
+                 ORDER BY p.track_id""", (source, list(track_ids)))
+    else:
+        cur.execute(
+            f"""SELECT p.track_id, p.sample_rate, p.duration_ms, p.ref_lufs,
+                       p.start_ramp, p.end_ramp, p.analyzer_ver, p.analyzed_at,
+                       p.media_signature, NULL::text, NULL::text
+                  FROM {_table('published_source_profiles')} p
+                 WHERE p.catalog_instance_id=%s AND p.track_id=ANY(%s)
+                 ORDER BY p.track_id""", (source, list(track_ids)))
     found = cur.fetchall()
     if [row[0] for row in found] != list(track_ids):
         raise RuntimeError("snapshot batch changed within its snapshot")
@@ -908,7 +946,7 @@ def _metadata(session):
 
 
 def _admit(db, source, session_id, token_hash, secret, size, mode, request_id, caller_key,
-           edge_refs=False, edge_schema=2):
+           edge_refs=False, edge_schema=2, include_edges=True):
     """Admission: one short transaction under the global advisory lock.
 
     Returns ``(state, expires_at)``; the ``capturing`` session row is
@@ -969,13 +1007,13 @@ def _admit(db, source, session_id, token_hash, secret, size, mode, request_id, c
                  catalog_instance_id, core_server_id, catalog_epoch,
                  profile_epoch, schema_version, page_size, snapshot_seq,
                  snapshot_count, expires_at, state, expiry_mode, client_request_id,
-                 edge_refs, edge_schema)
+                 edge_refs, edge_schema, include_edges)
                 VALUES (%s,%s,%s,%s,%s,%s,%s,%s,1,%s,%s,0,
-                        now() + make_interval(mins => %s), 'capturing', %s, %s, %s, %s)
+                        now() + make_interval(mins => %s), 'capturing', %s, %s, %s, %s, %s)
                 RETURNING expires_at""",
             (session_id, token_hash, secret, source, source, state[0], state[2],
              state[3], size, state[4], SESSION_MINUTES, mode, request_id, edge_refs,
-             edge_schema))
+             edge_schema, include_edges))
         expires_at = cur.fetchone()[0]
     db.commit()
     return state, expires_at
@@ -1051,11 +1089,12 @@ def _capture_snapshot(db, source, session_id, admitted):
         state = _state(cur, source)
         if (state[0], state[2], state[3]) != (admitted[0], admitted[2], admitted[3]):
             gone()
-        cur.execute(f"SELECT expires_at > now() FROM {_table('profile_bootstrap_sessions')} "
+        cur.execute(f"SELECT expires_at > now(), include_edges FROM {_table('profile_bootstrap_sessions')} "
                     "WHERE session_id=%s", (session_id,))
         row = cur.fetchone()
         if row is None or not row[0]:
             gone()  # replaced by a retried create (K5) while it waited
+        include_edges = bool(row[1])
         # Batches are planned one by one; JIT compilation would cost more
         # than a batch runs. A batch's edge join must be hashed or merged:
         # without statistics for a source's rows (a source added or refilled
@@ -1069,8 +1108,12 @@ def _capture_snapshot(db, source, session_id, admitted):
         byte_count = 0
         after = None
         while True:
-            rows, json_bytes, last, unrepresentable = _snapshot_batch(
-                cur, source, session_id, ordinal, after)
+            if include_edges:
+                rows, json_bytes, last, unrepresentable = _snapshot_batch(
+                    cur, source, session_id, ordinal, after)
+            else:
+                rows, json_bytes, last, unrepresentable = _snapshot_batch(
+                    cur, source, session_id, ordinal, after, False)
             if unrepresentable:
                 # The Python capture failed on these rows (psycopg2 has no
                 # datetime for them); keep failing rather than invent a text.
@@ -1133,7 +1176,8 @@ def _await_capture(db, source):
     db.commit()
 
 
-def _adopt(db, source, request_id, token_hash, size, mode, edge_refs, edge_schema=2):
+def _adopt(db, source, request_id, token_hash, size, mode, edge_refs, edge_schema=2,
+           include_edges=True):
     """1.3.4 create adoption: a K5 retry takes over the snapshot its own
     earlier create captured, instead of capturing the library again.
 
@@ -1143,8 +1187,9 @@ def _adopt(db, source, request_id, token_hash, size, mode, edge_refs, edge_schem
     rotates that session's token to its own and answers at once. A capture
     still running is waited for like a same-source create (then 503). Adopted
     only while the session is live and unclaimed, with the same page size,
-    expiry mode, edge opt-in and edge schema, and while the source still has the identity
-    and epochs it captured; otherwise the retry replaces it as before (K5).
+    expiry mode, edge opt-in, edge schema and edge inclusion, and while the
+    source still has the identity and epochs it captured; otherwise the retry
+    replaces it as before (K5).
     Returns the adopted session row, or None.
     """
     found = _find_retried(db, source, request_id)
@@ -1164,10 +1209,11 @@ def _adopt(db, source, request_id, token_hash, size, mode, edge_refs, edge_schem
                  WHERE session_id=%s AND source_scope=%s AND state='ready'
                    AND pages_served=0 AND expires_at > now()
                    AND page_size=%s AND expiry_mode=%s AND edge_refs=%s AND edge_schema=%s
+                   AND include_edges=%s
                    AND core_server_id=%s AND catalog_epoch=%s AND profile_epoch=%s
              RETURNING session_id, signing_secret, page_size, catalog_epoch,
                        profile_epoch, snapshot_seq, snapshot_count, expires_at""",
-            (token_hash, found[0], source, size, mode, edge_refs, edge_schema,
+            (token_hash, found[0], source, size, mode, edge_refs, edge_schema, include_edges,
              state[0], state[2], state[3]))
         adopted = cur.fetchone()
     db.commit()
@@ -1175,7 +1221,7 @@ def _adopt(db, source, request_id, token_hash, size, mode, edge_refs, edge_schem
 
 
 def _created(source, token, session_id, secret, size, catalog_epoch, profile_epoch,
-             snapshot_seq, count, expires_at, edge_refs, edge_schema=2):
+             snapshot_seq, count, expires_at, edge_refs, edge_schema=2, include_edges=True):
     created = {"protocol_version": 2, "schema_version": 1,
                "transfer_contract": TRANSFER_CONTRACT,
                "catalog_instance_id": source,
@@ -1193,6 +1239,9 @@ def _created(source, token, session_id, secret, size, catalog_epoch, profile_epo
     if edge_schema == 3:
         # SF.3: likewise.
         created["edge_schema"] = 3
+    if not include_edges:
+        # Opt-in edge omission: echoed only when false, so other creates answer as before.
+        created["include_edges"] = False
     return created
 
 
@@ -1204,7 +1253,7 @@ def create_session(body, caller=ANONYMOUS_CALLER):
     of its own earlier create (1.3.4, ``create_adoption``). Adoption captures
     nothing, so it counts against neither the rate limit nor the slots.
     """
-    size, mode, request_id, edge_refs, edge_schema = _create_options(body)
+    size, mode, request_id, edge_refs, edge_schema, include_edges = _create_options(body)
     source = body["catalog_instance_id"]
     token = secrets.token_hex(32)
     token_hash = hashlib.sha256(token.encode()).hexdigest()
@@ -1214,13 +1263,14 @@ def create_session(body, caller=ANONYMOUS_CALLER):
     with _connection() as db:
         if request_id is not None:
             adopted = _adopt(db, source, request_id, token_hash, size, mode, edge_refs,
-                             edge_schema)
+                             edge_schema, include_edges)
             if adopted is not None:
                 return _created(source, token, adopted[0], adopted[1], adopted[2],
                                 adopted[3], adopted[4], int(adopted[5]), int(adopted[6]),
-                                adopted[7], edge_refs, edge_schema)
+                                adopted[7], edge_refs, edge_schema, include_edges)
         admitted, expires_at = _admit(db, source, session_id, token_hash, secret, size, mode,
-                                      request_id, caller_key, edge_refs, edge_schema)
+                                      request_id, caller_key, edge_refs, edge_schema,
+                                      include_edges)
         try:
             _purge(db)
             ordinal, snapshot_seq = _capture(db, source, session_id, admitted)
@@ -1228,7 +1278,7 @@ def create_session(body, caller=ANONYMOUS_CALLER):
             _abandon(db, session_id)
             raise
     return _created(source, token, session_id, secret, size, admitted[2], admitted[3],
-                    snapshot_seq, ordinal, expires_at, edge_refs, edge_schema)
+                    snapshot_seq, ordinal, expires_at, edge_refs, edge_schema, include_edges)
 
 
 def snapshot_page(body):
@@ -1240,27 +1290,36 @@ def snapshot_page(body):
             if ordinal > session[11] or (ordinal != 0 and ordinal % session[8]):
                 invalid()
             session = _served(cur, session)
-            # Built in SQL, so the JSONB (and so the wire JSON) is exactly what
-            # the pre-K2 capture stored with the edge embedded. The lookup
-            # matches the row's track_id and media_revision (see _edge_lookup),
-            # so the edge payload is detoasted once, only to embed it.
-            # The page's rows are chosen (ORDER BY ... LIMIT) before the
-            # lookup: without statistics on the snapshot table (a fresh
-            # install) a planner could otherwise join every remaining row of
-            # the session, detoasting each edge, and limit only after sorting.
-            cur.execute(
-                f"""SELECT CASE WHEN edge.payload IS NOT NULL
-                            THEN s.payload || jsonb_build_object('edge_profile', edge.payload)
-                            ELSE s.payload END
-                      FROM (SELECT ordinal, payload, edge_ref
-                              FROM {_table('profile_bootstrap_snapshot')}
-                             WHERE session_id=%s AND ordinal>=%s
-                             ORDER BY ordinal LIMIT %s) s
-                      {_edge_lookup('s', 's.payload', edge_schema=session[17])}
-                     ORDER BY s.ordinal""",
-                (session[0], ordinal, session[8], session[4]))
-            # A row that embeds its own edge (captured before K2) in v3 (SF.3).
-            profiles = [edge_v3_embedded(row[0], session[17]) for row in cur.fetchall()]
+            if not session[18]:
+                cur.execute(
+                    f"""SELECT s.payload - 'edge_profile'
+                          FROM {_table('profile_bootstrap_snapshot')} s
+                         WHERE s.session_id=%s AND s.ordinal>=%s
+                         ORDER BY s.ordinal LIMIT %s""",
+                    (session[0], ordinal, session[8]))
+                profiles = [row[0] for row in cur.fetchall()]
+            else:
+                # Built in SQL, so the JSONB (and so the wire JSON) is exactly what
+                # the pre-K2 capture stored with the edge embedded. The lookup
+                # matches the row's track_id and media_revision (see _edge_lookup),
+                # so the edge payload is detoasted once, only to embed it.
+                # The page's rows are chosen (ORDER BY ... LIMIT) before the
+                # lookup: without statistics on the snapshot table (a fresh
+                # install) a planner could otherwise join every remaining row of
+                # the session, detoasting each edge, and limit only after sorting.
+                cur.execute(
+                    f"""SELECT CASE WHEN edge.payload IS NOT NULL
+                                THEN s.payload || jsonb_build_object('edge_profile', edge.payload)
+                                ELSE s.payload END
+                          FROM (SELECT ordinal, payload, edge_ref
+                                  FROM {_table('profile_bootstrap_snapshot')}
+                                 WHERE session_id=%s AND ordinal>=%s
+                                 ORDER BY ordinal LIMIT %s) s
+                          {_edge_lookup('s', 's.payload', edge_schema=session[17])}
+                         ORDER BY s.ordinal""",
+                    (session[0], ordinal, session[8], session[4]))
+                # A row that embeds its own edge (captured before K2) in v3 (SF.3).
+                profiles = [edge_v3_embedded(row[0], session[17]) for row in cur.fetchall()]
             following = ordinal + len(profiles)
             more = following < session[11]
             return {"protocol_version": 2, "schema_version": 1,
@@ -1296,39 +1355,52 @@ def catchup_page(body):
             if ordinal > count or (ordinal != 0 and ordinal % session[8]):
                 invalid()
             session = _served(cur, session)
-            # The page's rows are chosen before the edge lookup, as in
-            # snapshot_page. A session created with edge_refs (K6) gets a
-            # kept event's reference instead of its edge (ref-eligible
-            # upserts only; an edge publication is always resolved in full).
-            refs = ""
-            params = (session[0], ordinal, session[8], session[4])
-            if session[16]:
-                # In v3 (SF.3) a reference names the edge's v3 digest; the
-                # lookup's source is the first parameter then.
-                reference = edge_profile_ref_sql("c", "c.payload->'payload'", session[17], "%s")
-                refs = (f"""WHEN {EDGE_REF_KEPT.format(alias='c')}
-                            THEN jsonb_set(c.payload, '{{payload,edge_profile_ref}}',
-                                           {reference})
-                            """)
+            if not session[18]:
+                cur.execute(
+                    f"""SELECT CASE WHEN c.payload->'payload' IS NOT NULL
+                                         AND jsonb_typeof(c.payload->'payload')='object'
+                                    THEN jsonb_set(c.payload, '{{payload}}',
+                                                   (c.payload->'payload') - 'edge_profile' - 'edge_profile_ref')
+                                    ELSE c.payload END
+                          FROM {_table('profile_bootstrap_catchup')} c
+                         WHERE c.session_id=%s AND c.ordinal>=%s
+                         ORDER BY c.ordinal LIMIT %s""",
+                    (session[0], ordinal, session[8]))
+                changes = [row[0] for row in cur.fetchall()]
+            else:
+                # The page's rows are chosen before the edge lookup, as in
+                # snapshot_page. A session created with edge_refs (K6) gets a
+                # kept event's reference instead of its edge (ref-eligible
+                # upserts only; an edge publication is always resolved in full).
+                refs = ""
+                params = (session[0], ordinal, session[8], session[4])
+                if session[16]:
+                    # In v3 (SF.3) a reference names the edge's v3 digest; the
+                    # lookup's source is the first parameter then.
+                    reference = edge_profile_ref_sql("c", "c.payload->'payload'", session[17], "%s")
+                    refs = (f"""WHEN {EDGE_REF_KEPT.format(alias='c')}
+                                THEN jsonb_set(c.payload, '{{payload,edge_profile_ref}}',
+                                               {reference})
+                                """)
+                    if session[17] == 3:
+                        params = (session[4],) + params
+                cur.execute(
+                    f"""SELECT CASE {refs}WHEN edge.payload IS NOT NULL
+                                THEN jsonb_set(c.payload, '{{payload,edge_profile}}', edge.payload)
+                                ELSE c.payload END
+                          FROM (SELECT ordinal, payload, edge_ref
+                                  FROM {_table('profile_bootstrap_catchup')}
+                                 WHERE session_id=%s AND ordinal>=%s
+                                 ORDER BY ordinal LIMIT %s) c
+                          {_edge_lookup('c', "c.payload->'payload'", skip_kept=bool(session[16]),
+                                        edge_schema=session[17])}
+                         ORDER BY c.ordinal""",
+                    params)
+                changes = [row[0] for row in cur.fetchall()]
                 if session[17] == 3:
-                    params = (session[4],) + params
-            cur.execute(
-                f"""SELECT CASE {refs}WHEN edge.payload IS NOT NULL
-                            THEN jsonb_set(c.payload, '{{payload,edge_profile}}', edge.payload)
-                            ELSE c.payload END
-                      FROM (SELECT ordinal, payload, edge_ref
-                              FROM {_table('profile_bootstrap_catchup')}
-                             WHERE session_id=%s AND ordinal>=%s
-                             ORDER BY ordinal LIMIT %s) c
-                      {_edge_lookup('c', "c.payload->'payload'", skip_kept=bool(session[16]),
-                                    edge_schema=session[17])}
-                     ORDER BY c.ordinal""",
-                params)
-            changes = [row[0] for row in cur.fetchall()]
-            if session[17] == 3:
-                changes = [dict(change, payload=edge_v3_embedded(change.get("payload"), 3))
-                           if isinstance(change, dict) and change.get("payload") is not None else change
-                           for change in changes]
+                    changes = [dict(change, payload=edge_v3_embedded(change.get("payload"), 3))
+                               if isinstance(change, dict) and change.get("payload") is not None else change
+                               for change in changes]
             following = ordinal + len(changes)
             more = following < count
             next_seq = changes[-1]["seq"] if changes else (head if not more else session[9])

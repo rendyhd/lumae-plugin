@@ -9,6 +9,24 @@ still matters. Exact, code-verified wire behaviour for every version lives in
 
 ## Unreleased
 
+Opt-in waveform-only profile transfers (`include_edges=0`; contract §§2, 3.2–3.5).
+Nothing changes for existing clients: default responses remain byte-for-byte
+identical, and the upgrade adds one metadata-only `BOOLEAN NOT NULL DEFAULT TRUE`
+column on `profile_bootstrap_sessions`.
+
+- `GET /api/profiles`, `GET /api/profiles/bootstrap` and
+  `GET /api/profiles/changes` accept `include_edges=0` (or `false`,
+  case-insensitive) to omit `edge_profile` and `edge_profile_ref` without
+  joining `edge_profiles` (and strip any legacy embedded edges), preserving
+  dense change sequence numbers. Any value other than `0`, `1`, `false`,
+  `true`, empty or absent returns 400 `invalid_include_edges`.
+- `POST /api/profiles/bootstrap/sessions` accepts boolean `include_edges: false`
+  (echoed only when `false`, included in create-adoption matching) to skip
+  `edge_profiles` joins during snapshot capture, snapshot pages and catch-up.
+- Health advertises `capabilities.profile_stream.omit_edges: true` so large-library
+  clients in on-demand edge mode can sync waveform profiles ~50× smaller and
+  fetch larger pages.
+
 Artists in collections (Lumae CA.1; contract §5.10). Nothing changes until a
 version of Lumae that knows artist items syncs: an upgrade adds one empty table
 and one column, and phones need no update.

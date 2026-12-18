@@ -2395,21 +2395,31 @@ def fetch_profile_status_rows(ids, catalog_instance_id=None):
     return rows
 
 
-def fetch_published_profile_rows(ids, catalog_instance_id, edge_schema=2):
+def fetch_published_profile_rows(ids, catalog_instance_id, edge_schema=2, include_edges=True):
     if not ids:
         return []
     db = get_db()
     cur = db.cursor()
-    # SF.3: ``edge_schema`` 3 serves each edge's v3 projection (contract §4.5).
-    edge_columns = edge_payload_sql("e", edge_schema) + " AS payload"
-    cur.execute(
-        f"""SELECT p.track_id, p.sample_rate, p.duration_ms, p.ref_lufs,
-                  p.start_ramp, p.end_ramp, p.analyzer_ver, p.analyzed_at,
-                  p.media_signature, edge.payload AS edge_profile
-             FROM {table('published_source_profiles')} p {edge_join(columns=edge_columns)}
-            WHERE p.catalog_instance_id=%s AND p.track_id=ANY(%s)""",
-        (catalog_instance_id, ids),
-    )
+    if not include_edges:
+        cur.execute(
+            f"""SELECT p.track_id, p.sample_rate, p.duration_ms, p.ref_lufs,
+                      p.start_ramp, p.end_ramp, p.analyzer_ver, p.analyzed_at,
+                      p.media_signature, NULL::jsonb AS edge_profile
+                 FROM {table('published_source_profiles')} p
+                WHERE p.catalog_instance_id=%s AND p.track_id=ANY(%s)""",
+            (catalog_instance_id, ids),
+        )
+    else:
+        # SF.3: ``edge_schema`` 3 serves each edge's v3 projection (contract §4.5).
+        edge_columns = edge_payload_sql("e", edge_schema) + " AS payload"
+        cur.execute(
+            f"""SELECT p.track_id, p.sample_rate, p.duration_ms, p.ref_lufs,
+                      p.start_ramp, p.end_ramp, p.analyzer_ver, p.analyzed_at,
+                      p.media_signature, edge.payload AS edge_profile
+                 FROM {table('published_source_profiles')} p {edge_join(columns=edge_columns)}
+                WHERE p.catalog_instance_id=%s AND p.track_id=ANY(%s)""",
+            (catalog_instance_id, ids),
+        )
     columns = [desc[0] for desc in cur.description]
     rows = [dict(zip(columns, row)) for row in cur.fetchall()]
     cur.close()
@@ -3324,7 +3334,7 @@ def health():
                 "credits": credits_service.capability(),
                 "loudness": loudness_stream.capability(),
                 "transport": {"gzip": True},
-                "profile_stream": {"edge_refs": True},
+                "profile_stream": {"edge_refs": True, "omit_edges": True},
                 "analysis_vectors": {"generation_fallback": True, "missing": True, "strict_generation": True},
                 "analysis_chromaprints": chromaprint_capability(compatibility.adapter),
             },
@@ -4046,12 +4056,38 @@ def _invalid_edge_schema(exc):
     return _catalog_error("invalid_edge_schema", str(exc), 400)
 
 
+def _include_edges_requested():
+    """Opt-in edge omission (``capabilities.profile_stream.omit_edges``):
+    ``include_edges=0`` or ``false`` (case-insensitive) omits edge_profile and
+    edge_profile_ref without querying edge_profiles. Absent, empty, ``1`` or
+    ``true`` keeps the default (edges included). Any other value raises
+    ValueError -> 400 ``invalid_include_edges``.
+    """
+    value = request.args.get("include_edges")
+    if value is None:
+        return True
+    normalized = str(value).strip().lower()
+    if normalized in ("", "1", "true"):
+        return True
+    if normalized in ("0", "false"):
+        return False
+    raise ValueError("include_edges must be 0, 1, false or true")
+
+
+def _invalid_include_edges(exc):
+    return _catalog_error("invalid_include_edges", str(exc), 400)
+
+
 @bp.get("/api/profiles")
 def profiles():
     try:
         edge_schema = _edge_schema_requested()
     except ValueError as exc:
         return _invalid_edge_schema(exc)
+    try:
+        include_edges = _include_edges_requested()
+    except ValueError as exc:
+        return _invalid_include_edges(exc)
     try:
         source = resolve_profile_source(
             catalog_instance_id=request.args.get("catalog_instance_id")
@@ -4062,7 +4098,11 @@ def profiles():
     source_id = source["catalog_instance_id"]
     published = {
         row["track_id"]: row
-        for row in fetch_published_profile_rows(ids, source_id, edge_schema)
+        for row in (
+            fetch_published_profile_rows(ids, source_id, edge_schema)
+            if include_edges
+            else fetch_published_profile_rows(ids, source_id, edge_schema, include_edges=False)
+        )
     }
     # Attempts matter only for ids with no published profile.
     attempts = {
@@ -4111,6 +4151,10 @@ def profiles_bootstrap_api():
     except ValueError as exc:
         return _invalid_edge_schema(exc)
     try:
+        include_edges = _include_edges_requested()
+    except ValueError as exc:
+        return _invalid_include_edges(exc)
+    try:
         catalog_instance_id = str(request.args.get("catalog_instance_id") or "")
         if not catalog_instance_id:
             raise ValueError("catalog_instance_id is required")
@@ -4121,6 +4165,7 @@ def profiles_bootstrap_api():
                 page_token=request.args.get("page_token"),
                 limit=request.args.get("limit", 250),
                 edge_schema=edge_schema,
+                **({} if include_edges else {"include_edges": False}),
             ),
             no_store=False,
         )
@@ -4146,6 +4191,10 @@ def profile_changes_api():
         edge_schema = _edge_schema_requested()
     except ValueError as exc:
         return _invalid_edge_schema(exc)
+    try:
+        include_edges = _include_edges_requested()
+    except ValueError as exc:
+        return _invalid_include_edges(exc)
     cursor = request.args.get("cursor")
     if not cursor:
         return _catalog_error("cursor_required", "Profile cursor is required.", 400)
@@ -4158,6 +4207,7 @@ def profile_changes_api():
                 limit=request.args.get("limit", 250),
                 edge_refs=_edge_refs_requested(),
                 edge_schema=edge_schema,
+                **({} if include_edges else {"include_edges": False}),
             ),
             no_store=False,
         )

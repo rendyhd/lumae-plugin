@@ -573,6 +573,12 @@ def migrate_enrichment(db):
         lambda cur: migrations.ensure_columns(
             cur, t('profile_bootstrap_sessions'), "edge_schema SMALLINT NOT NULL DEFAULT 2",
         ),
+        # Opt-in edge omission: a session created with include_edges: false omits
+        # edge profiles (and edge_profile_ref) from capture, snapshot pages and
+        # catch-up without querying edge_profiles. Metadata-only default (true).
+        lambda cur: migrations.ensure_columns(
+            cur, t('profile_bootstrap_sessions'), "include_edges BOOLEAN NOT NULL DEFAULT TRUE",
+        ),
         lambda cur: migrations.ensure_index(cur, f"""
         CREATE INDEX IF NOT EXISTS {t('profile_bootstrap_sessions_request_idx')}
         ON {t('profile_bootstrap_sessions')} (source_scope, client_request_id)
@@ -903,7 +909,23 @@ def record_profile_deletions(cur, catalog_instance_id, track_ids):
     return seq
 
 
-def _profile_rows(cur, catalog_instance_id, after_track_id, limit, edge_schema=2):
+def _profile_rows(cur, catalog_instance_id, after_track_id, limit, edge_schema=2,
+                  include_edges=True):
+    if not include_edges:
+        cur.execute(
+            f"""
+            SELECT p.track_id, p.sample_rate, p.duration_ms, p.ref_lufs, p.start_ramp, p.end_ramp,
+                   p.analyzer_ver, p.analyzed_at, p.media_signature
+              FROM {t("published_source_profiles")} p
+             WHERE p.catalog_instance_id=%s AND p.track_id > %s
+             ORDER BY p.track_id LIMIT %s
+            """,
+            (catalog_instance_id, after_track_id or "", limit),
+        )
+        return [
+            serialize_profile(*row)
+            for row in cur.fetchall()
+        ]
     edge_columns = edge_payload_sql("e", edge_schema) + " AS payload"
     cur.execute(
         f"""
@@ -938,7 +960,8 @@ def _decode_page_token(value):
     return result
 
 
-def profile_bootstrap_page(db, catalog_instance_id, page_token=None, limit=250, edge_schema=2):
+def profile_bootstrap_page(db, catalog_instance_id, page_token=None, limit=250, edge_schema=2,
+                           include_edges=True):
     sources = resolve_catalog_source(db, catalog_instance_id=catalog_instance_id)
     if len(sources) != 1:
         raise ValueError("An explicit catalogue source is required")
@@ -958,7 +981,14 @@ def profile_bootstrap_page(db, catalog_instance_id, page_token=None, limit=250, 
     else:
         pinned_head = head_seq
         after = ""
-    rows = _profile_rows(cur, catalog_instance_id, after, limit + 1, edge_schema)
+    rows = _profile_rows(
+        cur,
+        catalog_instance_id,
+        after,
+        limit + 1,
+        edge_schema,
+        include_edges=include_edges,
+    )
     cur.close()
     has_more = len(rows) > limit
     rows = rows[:limit]
@@ -1011,7 +1041,7 @@ def edge_v3_embedded(payload, edge_schema):
     return payload
 
 
-def _changes_page_sql(edge_refs, edge_schema=2):
+def _changes_page_sql(edge_refs, edge_schema=2, include_edges=True):
     """(select, join) that serve a /changes page's journal rows (alias ``c``).
 
     A row journalled with an edge reference is joined back to its edge: the
@@ -1022,7 +1052,9 @@ def _changes_page_sql(edge_refs, edge_schema=2):
     rows, and without the opt-in a row reads exactly as the pre-K6 journal
     row with the edge embedded. With ``edge_refs`` a kept row carries
     ``edge_profile_ref`` instead, as journalled, and looks nothing up. Rows
-    journalled before K6 (NULL edge_ref) are served as stored.
+    journalled before K6 (NULL edge_ref) are served as stored. With
+    ``include_edges=False`` (``capabilities.profile_stream.omit_edges``) no
+    edge lookup runs at all and any embedded edge or reference is stripped.
 
     The found edge's own payload is returned as its own column, unmerged:
     ``read_profile_changes`` attaches it to the row's ``payload`` in Python.
@@ -1031,6 +1063,11 @@ def _changes_page_sql(edge_refs, edge_schema=2):
     (P3-2 follow-up: 108 ms p50 for a 250-event page against 83 ms), which a
     plain Python dict merge does not.
     """
+    if not include_edges:
+        payload = ("CASE WHEN c.payload IS NOT NULL AND jsonb_typeof(c.payload)='object' "
+                   "THEN c.payload - 'edge_profile' - 'edge_profile_ref' "
+                   "ELSE c.payload END AS payload")
+        return f"c.seq, c.track_id, c.operation, {payload}, c.created_at, NULL::jsonb AS edge_payload", "", 0
     kept = EDGE_REF_KEPT.format(alias="c")
     payload = "c.payload"
     lookup = "c.edge_ref IS NOT NULL"
@@ -1071,15 +1108,18 @@ def _changes_page_sql(edge_refs, edge_schema=2):
 
 
 def read_profile_changes(db, cursor_value, catalog_instance_id=None, limit=250, *,
-                         edge_refs=False, edge_schema=2):
+                         edge_refs=False, edge_schema=2, include_edges=True):
     """One /profiles/changes page. ``edge_refs`` is the K6 opt-in (P3-2);
-    ``edge_schema`` 3 serves edges and references in schema v3 (SF.3)."""
+    ``edge_schema`` 3 serves edges and references in schema v3 (SF.3);
+    ``include_edges=False`` omits edges and references without querying edge_profiles."""
     cursor = parse_opaque_cursor(cursor_value)
     expected_id = catalog_instance_id or cursor["catalog_instance_id"]
     sources = resolve_catalog_source(db, catalog_instance_id=expected_id)
     if len(sources) != 1 or sources[0]["catalog_instance_id"] != cursor["catalog_instance_id"]:
         raise ValueError("Cursor belongs to another profile source")
-    page_select, page_join, sources = _changes_page_sql(bool(edge_refs), edge_schema)
+    page_select, page_join, sources = _changes_page_sql(
+        bool(edge_refs), edge_schema, include_edges=bool(include_edges)
+    )
     cur = db.cursor()
     try:
         # State and events from one snapshot, checked for density (P1-7);
@@ -1105,14 +1145,14 @@ def read_profile_changes(db, cursor_value, catalog_instance_id=None, limit=250, 
     changes = []
     for row in rows:
         payload = _json(row[3])
-        edge_profile = _json(row[5])
+        edge_profile = _json(row[5]) if include_edges else None
         # ``edge.payload`` (row[5]) is only ever non-NULL when the join found
         # an edge for a non-"kept" edge_ref row (P3-2's invariant: such a
         # payload never already embeds one), so this is the same merge the
         # SQL ``||`` used to do, just in Python instead of in Postgres.
         if edge_profile is not None and isinstance(payload, dict):
             payload = dict(payload, edge_profile=edge_profile)
-        else:
+        elif include_edges:
             payload = edge_v3_embedded(payload, edge_schema)
         changes.append({
             "seq": int(row[0]),

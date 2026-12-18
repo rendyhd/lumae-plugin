@@ -21,15 +21,21 @@ def body(**updates):
 
 
 def test_defaults():
-    assert profile_bootstrap._create_options(body()) == (250, "absolute", None, False, 2)
+    assert profile_bootstrap._create_options(body()) == (250, "absolute", None, False, 2, True)
 
 
 def test_accepted_values():
     request_id = "6F9619FF-8B86-D011-B42D-00C04FC964FF"
     assert profile_bootstrap._create_options(body(
         page_size=10, expiry_mode="sliding", client_request_id=request_id,
-        edge_refs=True, edge_schema=3,
-    )) == (10, "sliding", request_id.lower(), True, 3)
+        edge_refs=True, edge_schema=3, include_edges=False,
+    )) == (10, "sliding", request_id.lower(), True, 3, False)
+    assert profile_bootstrap._create_options(body(include_edges=None)) == (
+        250, "absolute", None, False, 2, True
+    )
+    assert profile_bootstrap._create_options(body(include_edges=True)) == (
+        250, "absolute", None, False, 2, True
+    )
 
 
 @pytest.mark.parametrize("field,value,code", [
@@ -40,6 +46,8 @@ def test_accepted_values():
       for value in ("yes", 1, 0, "true", [], {})),
     *(("edge_schema", value, "invalid_edge_schema")
       for value in (4, 1, "3", 3.0, True, [], {})),
+    *(("include_edges", value, "invalid_profile_bootstrap")
+      for value in ("no", "false", "0", 0, 1, [], {})),
 ])
 def test_invalid_create_options_are_400(field, value, code):
     with pytest.raises(profile_bootstrap.BootstrapError) as exc:

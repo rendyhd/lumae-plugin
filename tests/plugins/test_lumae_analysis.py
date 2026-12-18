@@ -249,7 +249,7 @@ def test_health_endpoint_reports_schema_and_analyzer_versions(monkeypatch):
                 "schema_versions": [2],
             },
             "transport": {"gzip": True},
-            "profile_stream": {"edge_refs": True},
+            "profile_stream": {"edge_refs": True, "omit_edges": True},
             "analysis_vectors": {"generation_fallback": True, "missing": True, "strict_generation": True},
             # A v2 host has no chromaprint table.
             "analysis_chromaprints": {
