@@ -7,7 +7,11 @@ file gives the human-readable story, oldest detail first collapsed to what
 still matters. Exact, code-verified wire behaviour for every version lives in
 [`docs/contracts/LUMAE_SYNC_CONTRACT.md`](docs/contracts/LUMAE_SYNC_CONTRACT.md).
 
-## Unreleased
+## 1.12.0 (2026-12-19)
+
+Waveform-only profile transfers for large libraries, artists in collections,
+and a clearer picture of the background passes. AudioMuse 3.2.0 is still the
+minimum, and phones need no update.
 
 Opt-in waveform-only profile transfers (`include_edges=0`; contract §§2, 3.2–3.5).
 Nothing changes for existing clients: default responses remain byte-for-byte
@@ -51,6 +55,19 @@ and one column, and phones need no update.
   ids under the same locks as items, and merges an artist that is then in a
   collection twice.
 - The Living Collections page in AudioMuse does not show or add artists yet.
+
+Enrichment status and the Database state page
+
+- `GET /api/catalog/health` adds `enrichment_status` to each catalogue's
+  server entry: the runner's state, and for the waveform, edge and loudness
+  passes each one's `state`, `remaining`, `skipped_permanent` and
+  `failed_retrying`. It is read from the committed status summaries, writes
+  nothing, and is left out when it cannot be read.
+- The Database state and Settings pages show media the analyzer can never
+  measure as "Skipped (unmeasurable)" instead of "Awaiting new media", in a
+  neutral tone with the reason inline, no longer colour zero counts as
+  warnings or errors, explain deduplicated canonical analyses and the
+  post-analysis hooks, and add edge and loudness meters.
 
 ## 1.11.0 (2026-11-13)
 

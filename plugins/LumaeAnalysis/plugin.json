@@ -112,6 +112,14 @@
   },
   "versions": [
     {
+      "version": "1.12.0",
+      "min_core_version": "3.2.0",
+      "changelog": "Large libraries can sync much faster: a version of Lumae that fetches edge profiles only when it needs them can now download waveform profiles without them, about 50 times smaller. Collections can hold artists beside albums and tracks; nothing changes until a version of Lumae with artists in collections syncs, and AudioMuse's Living Collections page does not show artists yet. The catalogue health check now reports how far the waveform, edge and loudness passes have come, and the Database state page shows songs the analyzer can never measure as skipped, with the reason, instead of waiting.",
+      "imageUrl": "",
+      "checksum": "9edb1b7969411b31f3db4ffbeb96b370",
+      "sourceUrl": "https://raw.githubusercontent.com/rendyhd/lumae-plugin/main/dist/lumae_analysis/lumae_analysis_1.12.0.zip"
+    },
+    {
       "version": "1.11.0",
       "min_core_version": "3.2.0",
       "changelog": "Fixes from a review of the whole plugin. A music server that stops handing over files no longer costs tracks their retries: after three failed downloads in a row a background pass test-downloads another track of the library, and if that fails too it waits a minute and leaves the tracks for later. A song that cannot get its edge profile stops being retried after five failures. A Navidrome scan that misses a page of songs fails instead of publishing the rest of the library as deleted, and an applied Navidrome or Jellyfin ID change stays applied through a version change or a brief block (a Navidrome server whose old IDs are back from a restored database is followed instead). Opus files with silent edges get an edge profile. Phones signed in with the installation token or without sign-in keep their catalogue download when their address changes, and malformed requests answer 400 instead of an error page. With Workers set to every worker, the last new tracks of a batch no longer wait an hour for their volume and ramps. Album details from MusicBrainz no longer fail for albums such as Kygo's Kids in Love. A catalogue refresh that only changes cover art no longer rebuilds every similar album and artist. New: a route that hands the Chromaprints AudioMuse keeps to Lumae, for Lumae Explore. Also new: sync for Exclude from Keep playing, the list of songs Lumae never picks on its own; it stays empty until a version of Lumae with the list syncs.",
